@@ -15,19 +15,24 @@ from dataclasses import dataclass
 __all__ = [
     "LEGACY_TRACE_HEADER",
     "TRACEPARENT_HEADER",
+    "TRACESTATE_HEADER",
     "TraceContext",
     "active_trace_context",
+    "active_trace_details",
     "format_traceparent",
     "generate_span_id",
     "generate_trace_id",
     "inject_traceparent",
     "parse_traceparent",
     "register_active_context_provider",
+    "register_server_span_starter",
     "resolve_trace_id",
+    "start_server_span",
 ]
 
 TRACEPARENT_HEADER = "traceparent"
 LEGACY_TRACE_HEADER = "X-Trace-ID"
+TRACESTATE_HEADER = "tracestate"
 
 _TRACEPARENT_RE = re.compile(
     r"^(?P<version>[0-9a-f]{2})-"
@@ -104,10 +109,15 @@ def resolve_trace_id(traceparent: str | None, legacy: str | None) -> str:
 
 # --------------------------------------------------- active span lookup
 
-# Optional provider returning the active span's (trace_id, span_id), used in
-# the trace-context resolution order (explicit -> active span -> scope).
-# Registered by logtide_sdk.otel when OpenTelemetry tracing is configured.
+# Optional provider returning the active span's (trace_id, span_id) and
+# optionally (sampled, tracestate) as a 4-tuple, used in the trace-context
+# resolution order (explicit -> active span -> scope). Registered by
+# logtide_sdk.otel when OpenTelemetry tracing is configured.
 _active_context_provider = None
+
+# Optional factory creating the SERVER span of an inbound request. Registered
+# by logtide_sdk.otel together with the provider above.
+_server_span_starter = None
 
 
 def register_active_context_provider(provider) -> None:
@@ -116,22 +126,60 @@ def register_active_context_provider(provider) -> None:
     _active_context_provider = provider
 
 
+def register_server_span_starter(starter) -> None:
+    """Register (or clear, with None) the inbound server span factory."""
+    global _server_span_starter
+    _server_span_starter = starter
+
+
+def active_trace_details() -> tuple[str | None, str | None, bool, str | None]:
+    """Return the active span's (trace_id, span_id, sampled, tracestate).
+
+    ``(None, None, True, None)`` when no span is active.
+    """
+    if _active_context_provider is None:
+        return None, None, True, None
+    try:
+        result = _active_context_provider()
+    except Exception:
+        return None, None, True, None
+    if not result or result[0] is None:
+        return None, None, True, None
+    if len(result) >= 4:
+        return result[0], result[1], bool(result[2]), result[3]
+    return result[0], result[1], True, None
+
+
 def active_trace_context() -> tuple[str | None, str | None]:
     """Return the active span's (trace_id, span_id), or (None, None)."""
-    if _active_context_provider is None:
-        return None, None
+    trace_id, span_id, _, _ = active_trace_details()
+    return trace_id, span_id
+
+
+def start_server_span(method: str, path: str, headers):
+    """Start the SERVER span of an inbound request, or return None.
+
+    ``headers`` is a mapping of the request headers. Returns None when no
+    OpenTelemetry preset is configured. The returned handle has
+    ``set_route(route)``, ``set_status_code(code)``, ``record_exception(exc)``
+    and ``end()``; the span is the active one until ``end()``.
+    """
+    if _server_span_starter is None:
+        return None
     try:
-        return _active_context_provider()
+        return _server_span_starter(method, path, headers)
     except Exception:
-        return None, None
+        return None
 
 
 def inject_traceparent(headers) -> None:
     """Inject a W3C ``traceparent`` header for an outbound HTTP call (C25).
 
     Source order: active span (when OTel tracing is configured) -> current
-    scope's trace context. A scope without a span id gets a fresh one. Does
-    nothing when no trace context is active or the header is already set.
+    scope's trace context. The header carries the real sampled flag and, when
+    there is one, the ``tracestate`` header is sent along. A scope without a
+    span id gets a fresh one. Does nothing when no trace context is active or
+    the header is already set.
 
     Works with any mutable mapping (``requests``/``httpx`` headers dicts)::
 
@@ -142,17 +190,21 @@ def inject_traceparent(headers) -> None:
     if "traceparent" in headers:
         return
 
-    trace_id, span_id = active_trace_context()
+    trace_id, span_id, sampled, tracestate = active_trace_details()
     if trace_id is None:
         from logtide_sdk.scope import get_current_scope  # local: avoid cycle
 
         scope = get_current_scope()
         trace_id = scope.trace_id
         span_id = scope.span_id
+        sampled = True if scope.trace_sampled is None else scope.trace_sampled
+        tracestate = scope.trace_state
 
     if trace_id is None:
         return
     if span_id is None:
         span_id = generate_span_id()
 
-    headers[TRACEPARENT_HEADER] = format_traceparent(trace_id, span_id)
+    headers[TRACEPARENT_HEADER] = format_traceparent(trace_id, span_id, sampled)
+    if tracestate and "tracestate" not in headers:
+        headers[TRACESTATE_HEADER] = tracestate

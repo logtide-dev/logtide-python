@@ -101,6 +101,8 @@ class Scope:
         self.session_id: str | None = None
         self.trace_id: str | None = None
         self.span_id: str | None = None
+        self.trace_sampled: bool | None = None
+        self.trace_state: str | None = None
         self.breadcrumbs: deque[Breadcrumb] = deque(maxlen=max_breadcrumbs)
 
     # ---------------------------------------------------------- mutation
@@ -122,9 +124,17 @@ class Scope:
     def set_session_id(self, session_id: str | None) -> None:
         self.session_id = session_id
 
-    def set_trace_context(self, trace_id: str | None, span_id: str | None = None) -> None:
+    def set_trace_context(
+        self,
+        trace_id: str | None,
+        span_id: str | None = None,
+        sampled: bool | None = None,
+        trace_state: str | None = None,
+    ) -> None:
         self.trace_id = trace_id
         self.span_id = span_id
+        self.trace_sampled = sampled
+        self.trace_state = trace_state
 
     def add_breadcrumb(self, crumb: Breadcrumb | dict[str, Any]) -> None:
         if isinstance(crumb, dict):
@@ -144,6 +154,8 @@ class Scope:
         clone.session_id = self.session_id
         clone.trace_id = self.trace_id
         clone.span_id = self.span_id
+        clone.trace_sampled = self.trace_sampled
+        clone.trace_state = self.trace_state
         clone.breadcrumbs = deque(self.breadcrumbs, maxlen=self.max_breadcrumbs)
         return clone
 
