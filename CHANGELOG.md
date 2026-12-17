@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.0] - 2026-12-17
+
+### Added
+
+- **Server spans from the middleware**: with `configure_tracing` set up, the Flask, Django and Starlette/FastAPI middleware use the active OpenTelemetry server span (official instrumentors) or start the `SERVER` span themselves. The span is named `{METHOD} {route template}` (`GET /api/users/<int:uid>`), just `{METHOD}` when no route matched, and carries `http.route`, `http.method`, `http.target` and `http.status_code`. An inbound `traceparent` (and `tracestate`) is the parent; all-zero ids are ignored
+- Unhandled exceptions are recorded on the span (`exception` event with type, message and stacktrace, status ERROR); HTTP 5xx marks the span as ERROR. The span always ends, also when the client disconnects
+- `logtide_sdk.otel.LogTideSampler`: parent-based sampler. The rate applies to roots only and is decided by trace id (keep when the last 56 bits are at or above `ceil((1 - rate) * 2^56)`); a kept root with a rate below 1.0 carries `tracestate: ot=th:<threshold>` so LogTide can scale counts, and children keep it
+- `configure_tracing` also registers the W3C trace context and baggage propagator globally (when `set_global` is true)
+- Spans created by the SDK use the instrumentation scope `logtide-python` with the SDK version
+- `Scope.set_trace_context` accepts `sampled` and `trace_state`
+- `tracecontext.active_trace_details()`, `register_server_span_starter()` and `start_server_span()`
+
+### Changed
+
+- `configure_tracing` uses `LogTideSampler` instead of `TraceIdRatioBased`. Which traces are kept for a given rate can differ from 0.11
+- With the preset configured the middleware no longer generates its own trace id: request logs carry the trace and span id of the server span. Before, they had a separate generated trace id and no span id, so logs and spans did not correlate. The legacy `X-Trace-ID` header is ignored in that case
+- `inject_traceparent` sends the real sampled flag (it always sent `01`) and forwards `tracestate`. Without a span, the flag and `tracestate` of the inbound request are used
+- README documents the preset, the middleware behaviour and the official `requests`/`httpx` instrumentors, and no longer uses made up trace ids
+
 ## [0.11.0] - 2026-11-10
 
 ### Fixed
