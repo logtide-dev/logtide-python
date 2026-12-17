@@ -17,6 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Scope.set_trace_context` accepts `sampled` and `trace_state`
 - `tracecontext.active_trace_details()`, `register_server_span_starter()` and `start_server_span()`
 
+### Security
+
+- The `otel` extra now requires `opentelemetry-sdk` and `opentelemetry-exporter-otlp-proto-http` `>=1.45.2` (was `>=1.20.0`). The middleware passes the inbound `traceparent`/`tracestate` headers to the OpenTelemetry propagator, and `opentelemetry-api` before 1.45.1 and 1.45.2 had two regular expression denial of service flaws in parsing those headers (CVE-2026-114603, CVE-2026-126360), so a request from anyone could burn CPU. Upgrade the extra if you pinned an older version
+- `uv.lock` (used by development and CI only, it is not shipped) is updated to patched versions of aiohttp, django, starlette, urllib3, werkzeug, sqlparse, multidict, certifi, anyio and opentelemetry. None of those advisories reach users through the SDK dependencies
+
 ### Changed
 
 - `configure_tracing` uses `LogTideSampler` instead of `TraceIdRatioBased`. Which traces are kept for a given rate can differ from 0.11
