@@ -250,3 +250,25 @@ def test_starlette_requests_get_isolated_scopes(client):
     browsing = by_message["browsing"]
     assert "user" not in browsing.metadata
     assert "breadcrumbs" not in browsing.metadata
+
+
+def test_flask_without_preset_forwards_inbound_flag_and_tracestate(flask_app, client):
+    from logtide_sdk.scope import get_current_scope  # noqa: F401
+    from logtide_sdk.tracecontext import inject_traceparent
+
+    seen = {}
+
+    @flask_app.route("/out")
+    def out():
+        headers = {}
+        inject_traceparent(headers)
+        seen.update(headers)
+        return "ok"
+
+    flask_app.test_client().get(
+        "/out",
+        headers={"traceparent": f"00-{VALID_TRACE_ID}-00f067aa0ba902b7-00", "tracestate": "a=1"},
+    )
+    assert seen["traceparent"].startswith(f"00-{VALID_TRACE_ID}-")
+    assert seen["traceparent"].endswith("-00")
+    assert seen["tracestate"] == "a=1"
