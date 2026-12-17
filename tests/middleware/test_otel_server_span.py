@@ -347,11 +347,17 @@ def _boom(request):
     raise RuntimeError("kaput")
 
 
+def _missing(request):
+    from django.http import Http404
+
+    raise Http404("no such user")
+
+
 def _urlpatterns():
     from django.urls import include, path
 
     api = [path("users/<int:uid>/", _user)]
-    return [path("api/", include(api)), path("boom/", _boom)]
+    return [path("api/", include(api)), path("boom/", _boom), path("missing/", _missing)]
 
 
 def __getattr__(name):
@@ -403,3 +409,11 @@ def test_django_exception_recorded(django_client, client, otel):
     assert span.status.status_code == StatusCode.ERROR
     assert [e for e in span.events if e.name == "exception"]
     assert span.attributes["http.status_code"] == 500
+
+
+def test_django_http404_is_not_a_span_error(django_client, client, otel):
+    django_client.get("/missing/")
+    [span] = otel.get_finished_spans()
+    assert span.attributes["http.status_code"] == 404
+    assert span.status.status_code != StatusCode.ERROR
+    assert [e for e in span.events if e.name == "exception"]

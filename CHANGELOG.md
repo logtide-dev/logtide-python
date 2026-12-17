@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **Server spans from the middleware**: with `configure_tracing` set up, the Flask, Django and Starlette/FastAPI middleware use the active OpenTelemetry server span (official instrumentors) or start the `SERVER` span themselves. The span is named `{METHOD} {route template}` (`GET /api/users/<int:uid>`), just `{METHOD}` when no route matched, and carries `http.route`, `http.method`, `http.target` and `http.status_code`. An inbound `traceparent` (and `tracestate`) is the parent; all-zero ids are ignored
-- Unhandled exceptions are recorded on the span (`exception` event with type, message and stacktrace, status ERROR); HTTP 5xx marks the span as ERROR. The span always ends, also when the client disconnects
+- Unhandled exceptions are recorded on the span (`exception` event with type, message and stacktrace, status ERROR); HTTP 5xx marks the span as ERROR. An exception answered with a 4xx (a Django `Http404`) keeps its event but is not an error. The span always ends, also when the client disconnects
 - `logtide_sdk.otel.LogTideSampler`: parent-based sampler. The rate applies to roots only and is decided by trace id (keep when the last 56 bits are at or above `ceil((1 - rate) * 2^56)`); a kept root with a rate below 1.0 carries `tracestate: ot=th:<threshold>` so LogTide can scale counts, and children keep it
 - `configure_tracing` also registers the W3C trace context and baggage propagator globally (when `set_global` is true)
 - Spans created by the SDK use the instrumentation scope `logtide-python` with the SDK version

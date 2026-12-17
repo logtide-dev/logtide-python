@@ -132,7 +132,8 @@ class _ServerSpan:
 
     def __init__(self, tracer, method: str, path: str, headers) -> None:
         self._method = (method or "").upper()
-        self._has_error = False
+        self._error: str | None = None
+        self._code: int | None = None
         self._ended = False
         carrier = {str(k).lower(): v for k, v in dict(headers).items()}
         parent = _otel_propagate.extract(carrier, context=_otel_context.Context())
@@ -155,17 +156,15 @@ class _ServerSpan:
 
     def set_status_code(self, code: int) -> None:
         try:
-            self._span.set_attribute("http.status_code", int(code))
-            if int(code) >= 500 and not self._has_error:
-                self._span.set_status(Status(StatusCode.ERROR, f"HTTP {int(code)}"))
+            self._code = int(code)
+            self._span.set_attribute("http.status_code", self._code)
         except Exception:
             pass
 
     def record_exception(self, exc: BaseException) -> None:
         try:
             self._span.record_exception(exc)
-            self._span.set_status(Status(StatusCode.ERROR, str(exc) or type(exc).__name__))
-            self._has_error = True
+            self._error = str(exc) or type(exc).__name__
         except Exception:
             pass
 
@@ -175,6 +174,18 @@ class _ServerSpan:
         self._ended = True
         try:
             _otel_context.detach(self._token)
+        except Exception:
+            pass
+        try:
+            # The answer decides: an exception turned into a 4xx (a Http404) is
+            # no server error, one that escaped without a response is.
+            if self._code is None:
+                failed = self._error is not None
+            else:
+                failed = self._code >= 500
+            if failed:
+                message = self._error or f"HTTP {self._code}"
+                self._span.set_status(Status(StatusCode.ERROR, message))
         except Exception:
             pass
         try:
