@@ -22,7 +22,7 @@ except Exception as e:
     client.error("payment-service", "Payment failed", e)
 
 # Trace ID context
-with client.with_trace_id("request-123"):
+with client.with_trace_id("4bf92f3577b34da6a3ce929d0e0e4736"):
     client.info("api", "Request received")
     client.info("database", "Querying users")
     client.info("api", "Response sent")

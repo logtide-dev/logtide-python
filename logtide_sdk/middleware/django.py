@@ -13,9 +13,9 @@ except ImportError:
     )
 
 from logtide_sdk.client import LogTideClient
+from logtide_sdk.middleware._trace import RequestTrace, begin_request_trace
 from logtide_sdk.scope import push_scope
 from logtide_sdk.serialization import serialize_exception
-from logtide_sdk.tracecontext import resolve_trace_id
 
 
 class LogTideDjangoMiddleware:
@@ -67,40 +67,60 @@ class LogTideDjangoMiddleware:
         if self._should_skip(request.path):
             return self.get_response(request)
 
-        # Resolve the inbound trace context (kept local — not set on the shared
-        # client to avoid race conditions across concurrent requests).
-        # Order: W3C traceparent -> legacy X-Trace-ID -> generated (spec 005).
-        trace_id: str = resolve_trace_id(
-            request.headers.get("traceparent"),
-            request.headers.get("X-Trace-ID"),
-        )
-
         # Per-request scope isolation: breadcrumbs/user/tags set inside the
-        # view stay local to this request (spec 004 §6).
+        # view stay local to this request.
         with push_scope() as scope:
-            scope.set_trace_context(trace_id)
+            # Reuses the active OpenTelemetry span (official Django
+            # instrumentor), or opens the SERVER span when the preset is
+            # configured; otherwise the trace id comes from the inbound
+            # traceparent -> legacy X-Trace-ID -> generated.
+            trace = begin_request_trace(
+                scope,
+                method=request.method or "",
+                path=request.path,
+                headers=request.headers,
+            )
+            self._set_trace(request, trace)
 
             # Log request
             start_time = time.time()
-            if self.log_requests:
-                self._log_request(request, trace_id)
-
-            # Process request
             try:
-                response = self.get_response(request)
-            except Exception as e:
-                # Log error
-                if self.log_errors:
+                if self.log_requests:
+                    self._log_request(request, trace.trace_id)
+
+                # Process request
+                try:
+                    response = self.get_response(request)
+                except Exception as e:
+                    trace.record_exception(e)
+                    # Log error
+                    if self.log_errors:
+                        duration_ms = (time.time() - start_time) * 1000
+                        self._log_error(request, e, duration_ms, trace.trace_id)
+                    raise
+
+                match = getattr(request, "resolver_match", None)
+                trace.set_route(("/" + match.route.lstrip("/")) if match and match.route else None)
+                trace.set_status_code(response.status_code)
+
+                # Log response
+                if self.log_responses:
                     duration_ms = (time.time() - start_time) * 1000
-                    self._log_error(request, e, duration_ms, trace_id)
-                raise
+                    self._log_response(request, response, duration_ms, trace.trace_id)
 
-            # Log response
-            if self.log_responses:
-                duration_ms = (time.time() - start_time) * 1000
-                self._log_response(request, response, duration_ms, trace_id)
+                return response
+            finally:
+                trace.end()
 
-            return response
+    @staticmethod
+    def _set_trace(request: HttpRequest, trace: RequestTrace) -> None:
+        request._logtide_trace = trace  # type: ignore[attr-defined]
+
+    def process_exception(self, request: HttpRequest, exception: Exception) -> None:
+        """Record view exceptions (Django turns them into a 500 response)."""
+        trace = getattr(request, "_logtide_trace", None)
+        if trace is not None:
+            trace.record_exception(exception)
 
     def _should_skip(self, path: str) -> bool:
         """Check if path should be skipped."""

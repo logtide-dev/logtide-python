@@ -12,9 +12,9 @@ except ImportError:
     )
 
 from logtide_sdk.client import LogTideClient
+from logtide_sdk.middleware._trace import begin_request_trace
 from logtide_sdk.scope import push_scope
 from logtide_sdk.serialization import serialize_exception
-from logtide_sdk.tracecontext import resolve_trace_id
 
 
 class LogTideFlaskMiddleware:
@@ -59,6 +59,7 @@ class LogTideFlaskMiddleware:
             skip_health_check: Skip /health and /healthz
             skip_paths: List of paths to skip
         """
+        self.app = app
         self.client = client
         self.service_name = service_name
         self.log_requests = log_requests
@@ -80,19 +81,16 @@ class LogTideFlaskMiddleware:
         """Check if path should be skipped."""
         return path in self.skip_paths
 
-    def _trace_id(self) -> str:
-        """Resolve the request's trace ID once and cache it on g.
+    def _trace_id(self) -> str | None:
+        """Trace id argument for log calls of the current request.
 
-        Order: W3C traceparent -> legacy X-Trace-ID -> generated (spec 005).
-        Kept request-local (g) — never set on the shared client — to avoid
-        races across concurrent requests.
+        None when an OpenTelemetry span is active (the client then reads the
+        span's trace and span ids); otherwise the id resolved from the inbound
+        ``traceparent`` -> legacy ``X-Trace-ID`` -> generated. Kept
+        request-local (g), never set on the shared client.
         """
-        if not hasattr(g, "logtide_trace_id"):
-            g.logtide_trace_id = resolve_trace_id(
-                request.headers.get("traceparent"),
-                request.headers.get("X-Trace-ID"),
-            )
-        return g.logtide_trace_id
+        trace = g.get("logtide_trace")
+        return trace.trace_id if trace is not None else None
 
     def _before_request(self) -> None:
         """Log incoming request."""
@@ -104,7 +102,19 @@ class LogTideFlaskMiddleware:
         scope_cm = push_scope()
         g._logtide_scope_cm = scope_cm
         scope = scope_cm.__enter__()
-        scope.set_trace_context(self._trace_id())
+
+        # An official Flask instrumentor registered after this middleware has
+        # not started its span yet: do not open a second server span.
+        instrumented = bool(getattr(self.app, "_is_instrumented_by_opentelemetry", False))
+        g.logtide_trace = begin_request_trace(
+            scope,
+            method=request.method,
+            path=request.path,
+            headers=request.headers,
+            create_span=not instrumented,
+        )
+        rule = request.url_rule
+        g.logtide_trace.set_route(rule.rule if rule is not None else None)
 
         g.logtide_start_time = time.time()
 
@@ -134,6 +144,10 @@ class LogTideFlaskMiddleware:
         """Log response."""
         if self._should_skip(request.path):
             return response
+
+        trace = g.get("logtide_trace")
+        if trace is not None:
+            trace.set_status_code(response.status_code)
 
         if not self.log_responses:
             return response
@@ -190,7 +204,12 @@ class LogTideFlaskMiddleware:
         return response
 
     def _teardown_request(self, exc: BaseException | None = None) -> None:
-        """Restore the outer scope at the end of the request."""
+        """End the server span and restore the outer scope."""
+        trace = g.pop("logtide_trace", None)
+        if trace is not None:
+            if exc is not None:
+                trace.record_exception(exc)
+            trace.end()
         scope_cm = g.pop("_logtide_scope_cm", None)
         if scope_cm is not None:
             scope_cm.__exit__(None, None, None)
@@ -205,6 +224,12 @@ class LogTideFlaskMiddleware:
             resp: Response = error.get_response()
         else:
             resp = make_response("Internal Server Error", 500)
+
+        trace = g.get("logtide_trace")
+        if trace is not None and (
+            not isinstance(error, _werkzeug_exc.HTTPException) or (error.code or 500) >= 500
+        ):
+            trace.record_exception(error)
 
         if not self.log_errors or self._should_skip(request.path):
             return resp

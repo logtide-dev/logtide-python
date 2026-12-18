@@ -29,7 +29,7 @@
 - **Max buffer size** with silent drop policy to prevent memory leaks
 - **Query API** for searching and filtering logs
 - **Live tail** with Server-Sent Events (SSE)
-- **Trace ID context** for distributed tracing
+- **Distributed tracing** — OpenTelemetry preset exporting spans to LogTide, W3C `traceparent` propagation, logs correlated with the active span
 - **Global metadata** added to all logs
 - **Structured exception serialization** with parsed stack frames
 - **Internal metrics** (logs sent, errors, latency, circuit breaker trips)
@@ -63,6 +63,9 @@ pip install logtide-sdk[fastapi]
 
 # Starlette middleware (standalone, without FastAPI)
 pip install logtide-sdk[starlette]
+
+# OpenTelemetry tracing preset (spans exported to LogTide)
+pip install logtide-sdk[otel]
 
 # Install all extras
 pip install logtide-sdk[async,flask,django,fastapi,starlette]
@@ -111,7 +114,7 @@ client.close()
 | `circuit_breaker_reset_ms`  | `int`                  | `30000`   | Time before testing a half-open circuit        |
 | `debug`                     | `bool`                 | `False`   | Print debug output to console                  |
 | `global_metadata`           | `dict`                 | `{}`      | Metadata merged into every log entry           |
-| `auto_trace_id`             | `bool`                 | `False`   | Auto-generate a UUID trace ID per log          |
+| `auto_trace_id`             | `bool`                 | `False`   | Auto-generate a W3C trace ID per log           |
 | `payload_limits`            | `PayloadLimitsOptions` | see below | Safeguards against oversized payloads          |
 
 ### Payload Limits
@@ -284,36 +287,124 @@ values that aren't natively JSON-serializable (Pydantic models, dataclasses, set
 
 ---
 
-## Trace ID Context
+## Tracing
 
-### Manual Trace ID
+### OpenTelemetry preset
+
+`configure_tracing` sets up the official OpenTelemetry SDK to export spans to LogTide
+(`/v1/otlp/traces`, `X-API-Key`), registers the global tracer provider and the W3C propagator,
+and makes every log captured inside a span carry that span's `trace_id` and `span_id`.
+
+```bash
+pip install logtide-sdk[otel]
+```
 
 ```python
-client.set_trace_id('request-123')
+from logtide_sdk.otel import configure_tracing
+
+provider = configure_tracing(
+    dsn='https://lp_your_api_key_here@logs.example.com',  # or api_url=... + api_key=...
+    service='checkout',
+    environment='production',   # deployment.environment
+    release='1.4.2',            # service.version
+    traces_sample_rate=0.25,    # applies to root spans only
+)
+
+# on shutdown
+provider.shutdown()
+```
+
+| Parameter            | Type            | Default | Description                                                |
+| -------------------- | --------------- | ------- | ---------------------------------------------------------- |
+| `dsn`                | `str \| None`   | `None`  | `https://key@host`; alternative to `api_url` + `api_key`   |
+| `api_url`, `api_key` | `str \| None`   | `None`  | LogTide base URL and API key                               |
+| `service`            | `str`           | —       | `service.name`                                             |
+| `environment`        | `str \| None`   | `None`  | `deployment.environment`                                   |
+| `release`            | `str \| None`   | `None`  | `service.version`                                          |
+| `traces_sample_rate` | `float`         | `1.0`   | Fraction of root traces kept, 0.0 to 1.0                   |
+| `set_global`         | `bool`          | `True`  | Install the provider and the W3C propagator globally      |
+
+Sampling happens once per trace. The rate applies only to roots and is decided by trace id;
+children and requests carrying a `traceparent` follow the parent (flag `00` means the spans are
+not exported, the logs still are). A kept root with a rate below 1.0 carries `tracestate: ot=th:<threshold>`
+so LogTide can scale the counts, and the `tracestate` is passed on to downstream services.
+
+Spans are created with the standard OpenTelemetry API:
+
+```python
+tracer = provider.get_tracer('checkout')
+
+with tracer.start_as_current_span('charge-card') as span:
+    span.set_attribute('order.id', 42)
+    client.info('charging card')        # carries this span's trace_id and span_id
+```
+
+### Web frameworks
+
+With the preset configured, the Flask, Django, FastAPI and Starlette middleware use the OpenTelemetry
+server span of the request, so request logs and spans share one trace id:
+
+- If the official instrumentor created the span (`opentelemetry-instrumentation-flask`, `-django`,
+  `-fastapi`, `-asgi`), the middleware uses it. Instrument first, then add the LogTide middleware.
+- Otherwise the middleware starts the `SERVER` span itself, named `GET /users/<int:id>` from the route
+  template (just `GET` when no route matched, never the raw path), continues an inbound `traceparent`,
+  records unhandled exceptions on the span and marks HTTP 5xx as errors.
+
+Without the preset the middleware still reads the inbound `traceparent` and tags the logs with its
+trace id; spans are not created.
+
+### Outgoing calls
+
+For `requests` and `httpx` use the official instrumentors, they create the client span and send the
+`traceparent` and `tracestate` headers:
+
+```bash
+pip install opentelemetry-instrumentation-requests opentelemetry-instrumentation-httpx
+```
+
+```python
+from opentelemetry.instrumentation.requests import RequestsInstrumentor
+from opentelemetry.instrumentation.httpx import HTTPXInstrumentor
+
+RequestsInstrumentor().instrument()
+HTTPXInstrumentor().instrument()
+```
+
+For any other HTTP client, `inject_traceparent` adds the headers from the active span (with its real
+sampled flag and `tracestate`), or from the current scope when there is no span:
+
+```python
+from logtide_sdk.tracecontext import inject_traceparent
+
+headers = {}
+inject_traceparent(headers)
+my_client.get(url, headers=headers)
+```
+
+### Trace IDs without OpenTelemetry
+
+Trace IDs are 32 lowercase hex characters (W3C format). Set one by hand when you need to correlate
+logs yourself:
+
+```python
+client.set_trace_id('4bf92f3577b34da6a3ce929d0e0e4736')
 
 client.info('api', 'Request received')
 client.info('db', 'Querying users')
-client.info('api', 'Response sent')
 
 client.set_trace_id(None)  # clear
 ```
 
-### Scoped Trace ID (Context Manager)
-
 ```python
-with client.with_trace_id('request-456'):
+with client.with_trace_id('4bf92f3577b34da6a3ce929d0e0e4736'):
     client.info('api', 'Processing in context')
-    client.warn('cache', 'Cache miss')
 # Trace ID automatically restored after block
-```
 
-### Auto-Generated Trace ID
-
-```python
 with client.with_new_trace_id():
     client.info('worker', 'Background job started')
-    client.info('worker', 'Job completed')
 ```
+
+An explicit `trace_id` wins over the active span, which wins over the scope and the client-level ID.
 
 ---
 
@@ -350,7 +441,7 @@ result = client.query(QueryOptions(q='timeout', limit=50))
 ### Get Logs by Trace ID
 
 ```python
-logs = client.get_by_trace_id('trace-123')
+logs = client.get_by_trace_id('4bf92f3577b34da6a3ce929d0e0e4736')
 ```
 
 ### Aggregated Statistics
@@ -499,6 +590,8 @@ app.add_middleware(LogTideStarletteMiddleware, client=client, service_name='star
 ```
 
 All middleware auto-logs requests, responses (with duration and status code), and errors (with serialized exception metadata). Health check paths (`/health`, `/healthz`) are skipped by default.
+
+Trace context comes from the inbound W3C `traceparent` header. With the [OpenTelemetry preset](#opentelemetry-preset) configured the logs carry the `trace_id` and `span_id` of the request's server span (see [Web frameworks](#web-frameworks)).
 
 ---
 

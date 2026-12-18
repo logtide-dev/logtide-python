@@ -54,7 +54,7 @@ except Exception as e:
     client.error("database", "Query failed", e)
 
 # Trace ID context
-client.set_trace_id("request-456")
+client.set_trace_id("4bf92f3577b34da6a3ce929d0e0e4736")
 client.info("api", "Request received")
 client.set_trace_id(None)  # Clear
 
@@ -78,7 +78,7 @@ result = client.query(QueryOptions(q="timeout", limit=50))
 print(f"Search results: {len(result.logs)}")
 
 # Get logs by trace ID
-logs = client.get_by_trace_id("request-456")
+logs = client.get_by_trace_id("4bf92f3577b34da6a3ce929d0e0e4736")
 print(f"Trace has {len(logs)} logs")
 
 # Aggregated statistics

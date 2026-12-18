@@ -9,6 +9,7 @@ try:
     from starlette.middleware.base import BaseHTTPMiddleware
     from starlette.requests import Request
     from starlette.responses import Response
+    from starlette.routing import Match, Mount
     from starlette.types import ASGIApp
 except ImportError:
     raise ImportError(
@@ -17,8 +18,33 @@ except ImportError:
     )
 
 from logtide_sdk.client import LogTideClient
+from logtide_sdk.middleware._trace import begin_request_trace
 from logtide_sdk.scope import push_scope
-from logtide_sdk.tracecontext import resolve_trace_id
+
+
+def _route_template(scope) -> str | None:
+    """Route template of the request (``/api/users/{user_id}``), or None."""
+    app = scope.get("app")
+    routes = getattr(app, "routes", None)
+    if not routes:
+        return None
+    try:
+        return _match_route(routes, dict(scope), "")
+    except Exception:
+        return None
+
+
+def _match_route(routes, scope, prefix: str) -> str | None:
+    for route in routes:
+        match, child_scope = route.matches(scope)
+        if match != Match.FULL:
+            continue
+        if isinstance(route, Mount):
+            inner = {**scope, **child_scope}
+            nested = _match_route(getattr(route, "routes", []), inner, prefix + route.path)
+            return nested or (prefix + route.path) or None
+        return prefix + route.path
+    return None
 
 
 class LogTideStarletteMiddleware(BaseHTTPMiddleware):
@@ -83,37 +109,44 @@ class LogTideStarletteMiddleware(BaseHTTPMiddleware):
         if self._should_skip(request.url.path):
             return await call_next(request)
 
-        # Resolve the inbound trace context (kept local — not set on the shared
-        # client to avoid race conditions across concurrent requests).
-        # Order: W3C traceparent -> legacy X-Trace-ID -> generated (spec 005).
-        trace_id: str = resolve_trace_id(
-            request.headers.get("traceparent"),
-            request.headers.get("x-trace-id"),
-        )
-
         # Per-request scope isolation: breadcrumbs/user/tags set inside the
-        # handler stay local to this request (spec 004 §6).
+        # handler stay local to this request.
         with push_scope() as scope:
-            scope.set_trace_context(trace_id)
+            # Reuses the active OpenTelemetry span (official ASGI/FastAPI
+            # instrumentor), or opens the SERVER span when the preset is
+            # configured; otherwise the trace id comes from the inbound
+            # traceparent -> legacy X-Trace-ID -> generated.
+            trace = begin_request_trace(
+                scope,
+                method=request.method,
+                path=request.url.path,
+                headers=request.headers,
+            )
+            trace.set_route(_route_template(request.scope))
 
             start_time = time.time()
-
-            if self.log_requests:
-                self._log_request(request, trace_id)
-
             try:
-                response = await call_next(request)
-            except Exception as e:
-                if self.log_errors:
+                if self.log_requests:
+                    self._log_request(request, trace.trace_id)
+
+                try:
+                    response = await call_next(request)
+                except Exception as e:
+                    trace.record_exception(e)
+                    if self.log_errors:
+                        duration_ms = (time.time() - start_time) * 1000
+                        self._log_error(request, e, duration_ms, trace.trace_id)
+                    raise
+
+                trace.set_status_code(response.status_code)
+                if self.log_responses:
                     duration_ms = (time.time() - start_time) * 1000
-                    self._log_error(request, e, duration_ms, trace_id)
-                raise
+                    self._log_response(request, response, duration_ms, trace.trace_id)
 
-            if self.log_responses:
-                duration_ms = (time.time() - start_time) * 1000
-                self._log_response(request, response, duration_ms, trace_id)
-
-            return response
+                return response
+            finally:
+                # Also runs when the client disconnects (cancellation).
+                trace.end()
 
     def _should_skip(self, path: str) -> bool:
         return path in self.skip_paths
