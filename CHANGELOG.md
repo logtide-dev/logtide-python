@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.13.0] - 2026-12-21
+
+### Added
+
+- **AI calls** (`logtide_sdk.ai`): `wrap_openai` and `wrap_anthropic` return a copy of a sync or async client that records its calls as GenAI spans (model, tokens, finish reasons, errors), including streams, stream managers, tool runners, message threads and raw responses. `with_conversation` groups calls into a conversation and `start_ai_call` records any other provider or a tool your code runs
+- Prompts, answers, tool arguments and error messages are recorded only with `capture_content=True`
+- Extras `openai` (`>=1.92.0`) and `anthropic` (`>=0.60.0`). The spans need the `otel` extra and `configure_tracing`; without it the wrapped clients record nothing
+- `tracecontext.register_tracer()` and `registered_tracer()`
+
+Recent `anthropic` clients create their own spans: turn them off with `open_telemetry=False` or `ANTHROPIC_OPEN_TELEMETRY=false`, or every call is counted twice. See the README.
+
 ## [0.12.0] - 2026-12-17
 
 ### Added

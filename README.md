@@ -30,6 +30,7 @@
 - **Query API** for searching and filtering logs
 - **Live tail** with Server-Sent Events (SSE)
 - **Distributed tracing** — OpenTelemetry preset exporting spans to LogTide, W3C `traceparent` propagation, logs correlated with the active span
+- **AI calls** recorded as spans, with conversations, tokens and errors, for the OpenAI and Anthropic clients and any other provider
 - **Global metadata** added to all logs
 - **Structured exception serialization** with parsed stack frames
 - **Internal metrics** (logs sent, errors, latency, circuit breaker trips)
@@ -67,8 +68,12 @@ pip install logtide-sdk[starlette]
 # OpenTelemetry tracing preset (spans exported to LogTide)
 pip install logtide-sdk[otel]
 
+# AI calls (needs otel, plus the client you use)
+pip install logtide-sdk[otel,openai]
+pip install logtide-sdk[otel,anthropic]
+
 # Install all extras
-pip install logtide-sdk[async,flask,django,fastapi,starlette]
+pip install logtide-sdk[async,flask,django,fastapi,starlette,otel,openai,anthropic]
 ```
 
 ## Quick Start
@@ -405,6 +410,125 @@ with client.with_new_trace_id():
 ```
 
 An explicit `trace_id` wins over the active span, which wins over the scope and the client-level ID.
+
+---
+
+## AI calls
+
+`logtide_sdk.ai` records calls to language models as spans, which LogTide shows as conversations
+with tokens and cost. The `openai` (1.92 or newer) and `anthropic` (0.60 or newer) clients are
+optional: install the one you use. Importing the SDK loads neither.
+
+```bash
+pip install logtide-sdk[otel,openai,anthropic]
+```
+
+```python
+from anthropic import Anthropic
+from openai import OpenAI
+
+from logtide_sdk.ai import with_conversation, wrap_anthropic, wrap_openai
+from logtide_sdk.otel import configure_tracing
+
+configure_tracing(dsn='https://lp_your_api_key_here@logs.example.com', service='support-bot')
+
+openai_client = wrap_openai(OpenAI())
+# open_telemetry=False: see "Clients with their own spans" below
+claude = wrap_anthropic(Anthropic(open_telemetry=False))
+
+with with_conversation(ticket_id):
+    with openai_client.chat.completions.stream(model='gpt-4o', messages=messages) as stream:
+        print(stream.get_final_completion().choices[0].message.content)
+```
+
+The wrapped client is a copy of yours, of the same class, sharing its connections. Your client is
+left as it was. Sync and async clients give the same results, errors and streams as before, and
+without `configure_tracing` nothing is recorded.
+
+Recorded calls:
+
+- OpenAI: chat completions, responses and embeddings, also through `parse`, `stream`,
+  `with_raw_response` and `with_streaming_response`
+- Anthropic: `messages.create` and `beta.messages.create`, also through `parse`, `stream`,
+  `tool_runner`, message threads, `with_raw_response` and `with_streaming_response`
+
+Each call is one span, retries included. Streams, tool runners and threads often send their
+requests later: they keep the conversation and the parent span that were current when you called
+them, and the tools of a tool runner run in that context too.
+
+### Options
+
+```python
+wrap_openai(
+    client,
+    capture_content=False,     # default: no prompts, answers, tool arguments or error messages
+    conversation_id='abc',     # for every call of this client; with_conversation() wins over it
+    provider='groq',           # for OpenAI or Anthropic compatible providers
+    scope=scope,               # parent span, from logtide_sdk.Scope
+)
+```
+
+Without either, the `conversation` of a Responses request is used. A call is a child of the span
+of `scope`, or of the active OpenTelemetry span, or of the span of the current LogTide scope.
+Otherwise it starts its own trace.
+
+### Content
+
+Content is off by default. With it off, a failed call records the error type and the HTTP status,
+never the provider's message, which can quote the prompt.
+
+With `capture_content=True` messages and system instructions are recorded in the OpenTelemetry
+GenAI shape. Images, audio and documents are replaced by their type and size, and their links are
+left out, also inside tool results. A URL written in ordinary text stays. The input of an embedding
+is never recorded. Each attribute is kept under 10 240 characters: the oldest messages are dropped
+first, then long strings are shortened.
+
+### Tokens
+
+`gen_ai.usage.input_tokens` is always all input tokens, cached ones included, also for Anthropic,
+which counts them apart. When Anthropic reports `usage.iterations`, its entries are added up. A
+value the provider does not send is left out. Streaming options are never added for you: to get
+token counts on OpenAI chat streams pass `stream_options={'include_usage': True}`.
+
+### Other providers and tools
+
+```python
+from logtide_sdk.ai import start_ai_call
+
+with start_ai_call(provider='mistral', model='mistral-large-latest') as call:
+    answer = ask_mistral(question)
+    call.record_response(model=answer.model, id=answer.id, finish_reasons=['stop'])
+    call.record_usage(input_tokens=answer.prompt_tokens, output_tokens=answer.completion_tokens)
+
+# a tool your code runs for the model
+with start_ai_call(operation='execute_tool', tool_name='get_order',
+                   capture_content=True, tool_arguments=args) as call:
+    call.record_response(tool_result=get_order(**args))
+```
+
+An exception that leaves the `with` block is recorded and raised again. Without the block, use
+`record_error` and `end`. `input_tokens` must include cached tokens.
+
+### Clients with their own spans
+
+Recent versions of the `anthropic` client create their own OpenTelemetry spans, and
+`configure_tracing` sends them to LogTide as well, so a wrapped client would count every call
+twice. Turn the client's spans off with `Anthropic(open_telemetry=False)`,
+`client.with_options(open_telemetry=False)` or the environment variable
+`ANTHROPIC_OPEN_TELEMETRY=false`. To keep the client's spans instead, do not wrap it.
+
+### Limits
+
+- A stream span ends when the stream is read to the end, fails or is closed. A stream left with
+  `break` and never closed ends when Python collects it: use `with` to end it at once.
+- A call whose coroutine is never awaited records nothing. At most 1000 calls can be open at once:
+  past that the oldest one is dropped without being exported.
+- A raw response body you read yourself (`iter_bytes`, `iter_lines`) gives a span without usage or
+  response details.
+- OpenAI's `ResponsesToolRunner` takes the client as an argument: its requests use the context in
+  which they are sent, so run or iterate it inside `with_conversation`.
+- Not recorded: the legacy completions endpoint, the Assistants, Realtime and websocket APIs,
+  batches, token counting and reading back a background response.
 
 ---
 
