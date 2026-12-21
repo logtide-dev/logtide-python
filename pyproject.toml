@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "logtide-sdk"
-version = "0.12.0"
+version = "0.13.0"
 description = "Official Python SDK for LogTide - Self-hosted log management with async client, logging integration, batching, retry, circuit breaker, and middleware"
 readme = "README.md"
 license = { text = "MIT" }
@@ -55,6 +55,8 @@ otel = [
   "opentelemetry-sdk>=1.45.2",
   "opentelemetry-exporter-otlp-proto-http>=1.45.2",
 ]
+openai = ["openai>=1.92.0"]
+anthropic = ["anthropic>=0.60.0"]
 starlette = ["starlette>=0.27.0"]
 flask = ["flask>=2.0.0"]
 django = ["django>=3.2.0"]
@@ -63,6 +65,10 @@ fastapi = ["fastapi>=0.100.0", "starlette>=0.27.0"]
 [dependency-groups]
 tests = [
   "aiohttp>=3.9.0",
+  "openai>=1.92.0",
+  "anthropic>=0.60.0",
+  "opentelemetry-sdk>=1.45.2",
+  "opentelemetry-exporter-otlp-proto-http>=1.45.2",
   "starlette>=0.27.0",
   "httpx>=0.24.0",
   "flask>=2.0.0",
