@@ -33,6 +33,9 @@ _open_lock = threading.RLock()
 def _reset_after_fork() -> None:
     global _open_lock
     _open_lock = threading.RLock()
+    # they belong to the parent: ending one here would export it twice
+    for call in _open:
+        call._ended = True
     _open.clear()
 
 
