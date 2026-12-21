@@ -11,6 +11,7 @@ from __future__ import annotations
 import re
 import secrets
 from dataclasses import dataclass
+from typing import Any
 
 __all__ = [
     "LEGACY_TRACE_HEADER",
@@ -26,6 +27,8 @@ __all__ = [
     "parse_traceparent",
     "register_active_context_provider",
     "register_server_span_starter",
+    "register_tracer",
+    "registered_tracer",
     "resolve_trace_id",
     "start_server_span",
 ]
@@ -119,6 +122,10 @@ _active_context_provider = None
 # by logtide_sdk.otel together with the provider above.
 _server_span_starter = None
 
+# The OpenTelemetry tracer of the preset, used by logtide_sdk.ai. None until
+# configure_tracing runs, so AI helpers record nothing before that.
+_tracer = None
+
 
 def register_active_context_provider(provider) -> None:
     """Register (or clear, with None) the active-span context provider."""
@@ -130,6 +137,17 @@ def register_server_span_starter(starter) -> None:
     """Register (or clear, with None) the inbound server span factory."""
     global _server_span_starter
     _server_span_starter = starter
+
+
+def register_tracer(tracer: Any) -> None:
+    """Register (or clear, with None) the tracer of the SDK's own spans."""
+    global _tracer
+    _tracer = tracer
+
+
+def registered_tracer() -> Any:
+    """The tracer set up by ``configure_tracing``, or None."""
+    return _tracer
 
 
 def active_trace_details() -> tuple[str | None, str | None, bool, str | None]:

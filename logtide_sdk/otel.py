@@ -52,6 +52,7 @@ from logtide_sdk.dsn import parse_dsn
 from logtide_sdk.tracecontext import (
     register_active_context_provider,
     register_server_span_starter,
+    register_tracer,
 )
 
 __all__ = ["LogTideSampler", "configure_tracing"]
@@ -244,6 +245,7 @@ def configure_tracing(
 
     tracer = provider.get_tracer(SDK_NAME, VERSION)
     register_active_context_provider(_active_span_context)
+    register_tracer(tracer)
     register_server_span_starter(
         lambda method, path, headers: _ServerSpan(tracer, method, path, headers)
     )
