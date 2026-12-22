@@ -4,7 +4,9 @@ from typing import Any
 from logtide_sdk.models import PayloadLimitsOptions
 
 
-def apply_payload_limits(value: Any, path: str, lim: PayloadLimitsOptions) -> Any:
+def apply_payload_limits(
+    value: Any, path: str, lim: PayloadLimitsOptions, above: tuple[int, ...] = ()
+) -> Any:
     """Recursively apply payload limits and hide base64 to a metadata value."""
 
     if value is None:
@@ -21,11 +23,14 @@ def apply_payload_limits(value: Any, path: str, lim: PayloadLimitsOptions) -> An
             return value[: lim.max_field_size] + lim.truncation_marker
         return value
 
+    if isinstance(value, (dict, list)):
+        if id(value) in above or len(above) > 100:
+            return "[circular]"
+        above = (*above, id(value))
     if isinstance(value, dict):
-        return {k: apply_payload_limits(v, f"{path}.{k}", lim) for k, v in value.items()}
-
+        return {k: apply_payload_limits(v, f"{path}.{k}", lim, above) for k, v in value.items()}
     if isinstance(value, list):
-        return [apply_payload_limits(v, f"{path}[{i}]", lim) for i, v in enumerate(value)]
+        return [apply_payload_limits(v, f"{path}[{i}]", lim, above) for i, v in enumerate(value)]
 
     return value
 

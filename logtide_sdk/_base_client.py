@@ -1,4 +1,8 @@
+import gzip
 from typing import Any
+
+from logtide_sdk._queue import Limits, Queue
+from logtide_sdk.circuit_breaker import CircuitBreaker
 
 from logtide_sdk.json_encoder import logtide_json_dumps
 from logtide_sdk.models import ClientOptions, LogEntry, PayloadLimitsOptions
@@ -6,6 +10,28 @@ from logtide_sdk.payload_limits import apply_payload_limits
 from logtide_sdk.scope import get_current_scope
 from logtide_sdk.serialization import serialize_exception
 from logtide_sdk.tracecontext import active_trace_context, generate_trace_id
+
+
+def serialise(entry: LogEntry) -> str:
+    """One entry as JSON that can always be encoded."""
+    text = logtide_json_dumps(entry.to_dict())
+    return text.encode("utf-8", "replace").decode("utf-8")
+
+
+def ingest_url(api_url: str) -> str:
+    """The ingestion endpoint, also when the configured URL already ends with it."""
+    return f"{api_url.rstrip('/').removesuffix('/api/v1/ingest')}/api/v1/ingest"
+
+
+def request_body(entries: list[str]) -> tuple[str | bytes, dict[str, str]]:
+    """The body of one ingestion request and the headers it needs."""
+    body = '{"logs":[' + ",".join(entries) + "]}"
+    if len(body) > _COMPRESS_OVER:
+        return gzip.compress(body.encode("utf-8"), 6), {"Content-Encoding": "gzip"}
+    return (body if body.isascii() else body.encode("utf-8")), {}
+
+
+_COMPRESS_OVER = 1024 * 1024
 
 
 class BaseClient:
@@ -19,6 +45,21 @@ class BaseClient:
         self._payload_limits = options.payload_limits or PayloadLimitsOptions()
         self._trace_id: str | None = None
         self._closed = False
+
+    def _make_queue(self) -> Queue:
+        options = self.options
+        limits = Limits(
+            batch_size=options.batch_size,
+            max_batch_bytes=options.max_batch_bytes,
+            max_buffer_size=options.max_buffer_size,
+            max_buffer_bytes=options.max_buffer_bytes,
+            max_retries=options.max_retries,
+            retry_delay=options.retry_delay_ms / 1000,
+        )
+        breaker = CircuitBreaker(
+            options.circuit_breaker_threshold, options.circuit_breaker_reset_ms
+        )
+        return Queue(limits, breaker)
 
     def set_trace_id(self, trace_id: str | None) -> None:
         """Set trace ID for subsequent logs."""
@@ -46,14 +87,14 @@ class BaseClient:
         entry.metadata = apply_payload_limits(entry.metadata, "root", lim)
 
         raw = logtide_json_dumps(entry)
-        if len(raw.encode()) > lim.max_log_size:
+        if len(raw.encode("utf-8", "replace")) > lim.max_log_size:
             if self.options.debug:
                 # TODO: replace all prints with logging
                 print(f"[LogTide] Log entry too large ({len(raw)} bytes), truncating metadata")
 
             entry.metadata = {
                 "_truncated": True,
-                "_original_size": len(raw.encode()),
+                "_original_size": len(raw.encode("utf-8", "replace")),
             }
 
     def _process_metadata_or_error(

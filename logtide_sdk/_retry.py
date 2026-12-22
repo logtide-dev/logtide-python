@@ -7,9 +7,14 @@ Retryable: network errors, 408, 429, 5xx. Permanent client errors (other
 
 from __future__ import annotations
 
+import logging
+import time
+from email.utils import parsedate_to_datetime
 from typing import Any
 
-__all__ = ["classify_failure"]
+log = logging.getLogger(__name__)
+
+__all__ = ["classify_failure", "failure_of"]
 
 
 def _status_and_headers(exc: Exception) -> tuple[int | None, Any]:
@@ -24,6 +29,29 @@ def _status_and_headers(exc: Exception) -> tuple[int | None, Any]:
     if isinstance(status, int):
         return status, getattr(exc, "headers", None)
     return None, None
+
+
+def _seconds(raw: Any) -> float | None:
+    """Delta seconds, or an HTTP date turned into them."""
+    try:
+        seconds = float(raw)
+    except (TypeError, ValueError):
+        try:
+            seconds = max(0.0, parsedate_to_datetime(str(raw)).timestamp() - time.time())
+        except (TypeError, ValueError):
+            return None
+    return seconds if seconds >= 0 else None
+
+
+def failure_of(exc: Exception) -> tuple[str, float | None]:
+    """``(kind, retry_after)``: ``retry``, ``split`` (400, 413) or ``drop``."""
+    retryable, retry_after = classify_failure(exc)
+    if retryable:
+        return "retry", retry_after
+    status, _ = _status_and_headers(exc)
+    if status in (401, 403):
+        log.debug("LogTide refused the API key (%s)", status)
+    return ("split" if status in (400, 413) else "drop"), None
 
 
 def classify_failure(exc: Exception) -> tuple[bool, float | None]:
@@ -42,11 +70,6 @@ def classify_failure(exc: Exception) -> tuple[bool, float | None]:
         except AttributeError:
             raw = None
         if raw is not None:
-            try:
-                seconds = float(raw)
-                if seconds >= 0:
-                    retry_after = seconds
-            except (TypeError, ValueError):
-                pass
+            retry_after = _seconds(raw)
 
     return retryable, retry_after
