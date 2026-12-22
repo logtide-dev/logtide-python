@@ -509,3 +509,30 @@ def test_kept_thread_carries_no_old_conversation(fake, clients):
     with thread.stream(MESSAGES[0]) as stream:
         stream.until_done()
     assert [s.attrs.get("gen_ai.conversation.id") for s in fake.spans()] == ["first", None, None]
+
+
+def test_thread_falls_back_on_where_it_was_made_only_while_open(fake, clients):
+    wrapped = wrap_anthropic(clients.anthropic())
+    if not hasattr(wrapped.beta.messages, "thread"):
+        pytest.skip("no message threads in this anthropic version")
+    fake.reply = anthropic_reply()
+    tracer = fake.provider.get_tracer("app")
+
+    with ThreadPoolExecutor(1) as pool:  # a worker with no context of its own
+        with with_conversation("made"), tracer.start_as_current_span("app"):
+            thread = wrapped.beta.messages.thread(model="claude-x", max_tokens=10)
+            pool.submit(thread.send, MESSAGES[0]).result()  # both still open
+
+            def own_conversation():
+                with with_conversation("own"):  # captured in part: not completed
+                    thread.send(MESSAGES[0])
+
+            pool.submit(own_conversation).result()
+        pool.submit(thread.send, MESSAGES[0]).result()  # both closed
+
+    spans = fake.spans()
+    app = next(s for s in spans if s.name == "app")
+    open_, own, closed = [s for s in spans if s.name != "app"]
+    assert (open_.attrs.get("gen_ai.conversation.id"), open_.parent) == ("made", app.span_id)
+    assert (own.attrs.get("gen_ai.conversation.id"), own.parent) == ("own", "")
+    assert (closed.attrs.get("gen_ai.conversation.id"), closed.parent) == (None, "")

@@ -21,7 +21,18 @@ from logtide_sdk.scope import Scope, get_current_scope
 
 log = logging.getLogger(__name__)
 
-_conversation: ContextVar[str | None] = ContextVar("logtide_ai_conversation", default=None)
+
+
+class _Entered:
+    """One entry into a ``with_conversation`` block."""
+
+    __slots__ = ("id", "open")
+
+    def __init__(self, id: str) -> None:
+        self.id, self.open = id, True
+
+
+_conversation: ContextVar[_Entered | None] = ContextVar("logtide_ai_conversation", default=None)
 
 # calls never ended (a promise nobody reads) must not pile up
 MAX_OPEN_CALLS = 1000
@@ -100,10 +111,11 @@ class with_conversation:
 
     def __init__(self, conversation_id: str) -> None:
         self._id = conversation_id
-        self._tokens: list[Token[str | None]] = []
+        self._entered: list[tuple[_Entered, Token[_Entered | None]]] = []
 
     def __enter__(self) -> None:
-        self._tokens.append(_conversation.set(self._id))
+        entered = _Entered(self._id)
+        self._entered.append((entered, _conversation.set(entered)))
 
     def __exit__(
         self,
@@ -112,7 +124,9 @@ class with_conversation:
         traceback: TracebackType | None,
     ) -> None:
         try:
-            _conversation.reset(self._tokens.pop())
+            entered, token = self._entered.pop()
+            entered.open = False
+            _conversation.reset(token)
         except (ValueError, IndexError):
             # left from another context (a generator closed by another task)
             pass
@@ -124,6 +138,21 @@ class Snapshot:
 
     conversation: str | None
     parent: Any  # an OpenTelemetry context
+    entered: _Entered | None = None
+
+    def or_made_in(self, made: Snapshot) -> Snapshot:
+        """For an object that sends many times: what is current at this send, or,
+        when nothing is, what it was made in as far as that is still open."""
+        from opentelemetry import trace
+
+        if self.conversation or trace.get_current_span(self.parent).get_span_context().is_valid:
+            return self  # even in part: never completed from elsewhere
+        conversation, parent = None, self.parent
+        if made.entered is not None and made.entered.open:
+            conversation = made.entered.id
+        if trace.get_current_span(made.parent).is_recording():
+            parent = made.parent
+        return Snapshot(conversation, parent, made.entered)
 
 
 def _scope_parent(scope: Scope) -> Any:
@@ -163,7 +192,12 @@ def capture(scope: Scope | None = None) -> Snapshot | None:
     if parent is None:
         parent = _scope_parent(get_current_scope())
     # an empty context starts a new trace
-    return Snapshot(_conversation.get(), parent if parent is not None else context.Context())
+    entered = _conversation.get()
+    return Snapshot(
+        entered.id if entered else None,
+        parent if parent is not None else context.Context(),
+        entered,
+    )
 
 
 @contextmanager
@@ -171,7 +205,7 @@ def entered(snapshot: Snapshot) -> Generator[None]:
     """Run a step of a helper where the application created it."""
     from opentelemetry import context
 
-    conversation = _conversation.set(snapshot.conversation)
+    conversation = _conversation.set(snapshot.entered)
     token = context.attach(snapshot.parent)
     try:
         yield

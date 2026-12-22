@@ -331,6 +331,7 @@ def _at_this_moment(
     client: Any,
     name: str,
     bind: Callable[[Any], Callable[..., Any]],
+    made: Snapshot | None = None,
 ) -> Callable[..., Any]:
     """Call ``bind(pinned client)``, so later requests keep what is current now."""
     module, options = client.__dict__[_OPTIONS]
@@ -339,6 +340,8 @@ def _at_this_moment(
         snapshot = _call.capture(options.scope)
         if snapshot is None:
             return None
+        if made is not None:
+            snapshot = snapshot.or_made_in(made)
         bound = _clone(client)
         _hook(bound, module, options, snapshot)
         return bind(bound), snapshot
@@ -373,6 +376,8 @@ def _thread_factory(original: Callable[..., Any], client: Any) -> Callable[..., 
 
 
 def _pin_thread(thread: Any, client: Any) -> None:
+    made = _call.capture(client.__dict__[_OPTIONS][1].scope)
+
     def pinned(name: str, original: Callable[..., Any]) -> Callable[..., Any]:
         def bind(bound: Any) -> Callable[..., Any]:
             # the same conversation history, on a client that remembers this moment
@@ -383,7 +388,7 @@ def _pin_thread(thread: Any, client: Any) -> None:
             method: Callable[..., Any] = getattr(twin, name)
             return method
 
-        return _at_this_moment(original, client, name, bind)
+        return _at_this_moment(original, client, name, bind, made)
 
     for name in _THREAD_METHODS:
         if hasattr(thread, name):
