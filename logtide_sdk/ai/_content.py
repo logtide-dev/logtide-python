@@ -9,6 +9,7 @@ content capture is on.
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -16,14 +17,17 @@ from typing import Any
 MAX_CONTENT_LENGTH = 10_240
 
 _CUT = "...[truncated]"
-# objects with one of these types are parts: their links are removed
-_LINK_PARTS = frozenset(
+# `type` values of objects that stand for an image, a file or a link
+_FILE_PARTS = frozenset(
     (
         "audio",
+        "base64",
+        "blob",
         "document",
         "file",
         "image",
         "image_url",
+        "input_audio",
         "input_file",
         "input_image",
         "resource",
@@ -33,7 +37,21 @@ _LINK_PARTS = frozenset(
         "video",
     )
 )
-_LINK_KEYS = frozenset(("file_url", "image_url", "uri", "url"))
+# where such a part carries its bytes, or its link
+_BYTE_KEYS = ("data", "file_data", "content", "blob")
+_LINK_KEYS = (
+    "uri",
+    "url",
+    "file_url",
+    "image_url",
+    "file_uri",
+    "file_id",
+    "source",
+    "file",
+    "input_audio",
+    "resource",
+)
+_MAX_DEPTH = 32
 
 
 def get(value: Any, key: str) -> Any:
@@ -59,7 +77,7 @@ def parse_arguments(value: Any) -> Any:
     if isinstance(value, str) and value.lstrip()[:1] in ("{", "["):
         try:
             return json.loads(value)
-        except ValueError:
+        except (ValueError, RecursionError):
             pass
     return value
 
@@ -97,36 +115,100 @@ def _is_base64_url(value: str) -> bool:
     return value.startswith("data:") and ";base64," in value
 
 
-def scrub(value: Any) -> Any:
-    """Remove file bytes and the links of parts from any structure, at any depth."""
+def _text_size(value: str) -> int:
+    return len(value.encode("utf-8", "replace"))
+
+
+def _file_part(part: Mapping[Any, Any]) -> dict[str, Any] | None:
+    """A file or link part reduced to what it is and how big, or None."""
+    kind = part.get("type")
+    if not isinstance(kind, str) or kind not in _FILE_PARTS:
+        return None
+    if not any(part.get(key) is not None for key in (*_BYTE_KEYS, *_LINK_KEYS)):
+        return None
+    # the bytes may sit one level down: `source`, `file`, `resource`, ...
+    holders = [part, *(v for v in map(part.get, _LINK_KEYS) if isinstance(v, Mapping))]
+    mime_type: Any = None
+    size: int | None = None
+    for holder in holders:
+        for key in ("mime_type", "media_type", "mimeType"):
+            mime_type = mime_type or holder.get(key)
+        for key in (*_BYTE_KEYS, "url", "image_url", "text"):
+            value = holder.get(key)
+            if size is not None:
+                break
+            if isinstance(value, (bytes, bytearray, memoryview)):
+                size = len(value)
+            elif not isinstance(value, str):
+                continue
+            elif value.startswith("data:"):
+                blob = url_part(None, value)
+                mime_type = mime_type or blob.get("mime_type")
+                size = blob.get("size")
+            elif key == "text":
+                # the text of an embedded resource is the file itself
+                size = _text_size(value) if holder is not part else None
+            elif key not in ("url", "image_url"):
+                # the `data` of a text source is the text itself, not base64
+                size = _text_size(value) if holder.get("type") == "text" else _base64_size(value)
+    out: dict[str, Any] = {"type": kind}
+    if isinstance(part.get("modality"), str):
+        out["modality"] = part["modality"]
+    if isinstance(mime_type, str) and mime_type:
+        out["mime_type"] = mime_type
+    if isinstance(part.get("size"), int):
+        out["size"] = part["size"]
+    elif size is not None:
+        out["size"] = size
+    return out
+
+
+def scrub(value: Any, parts: bool = True, above: tuple[int, ...] = ()) -> Any:
+    """Remove file bytes and the links of parts, at any depth, and make it JSON.
+
+    A URL inside ordinary text stays. With ``parts`` false (the arguments of a
+    tool, which are not parts) only bytes and whole ``data:`` URLs are replaced.
+    A value that cannot be read is replaced by its type, alone.
+    """
+    try:
+        return _scrub(value, parts, above)
+    except Exception:  # noqa: BLE001  # one unreadable value, not the whole content
+        return f"[{type(value).__name__}]"
+
+
+def _scrub(value: Any, parts: bool, above: tuple[int, ...]) -> Any:
     if isinstance(value, str):
-        return url_part("file", value) if _is_base64_url(value) else value
-    if value is None or isinstance(value, (bool, int, float)):
+        if value.startswith("data:") and ";base64," in value:
+            return url_part("file", value)
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if value is None or isinstance(value, (bool, int)):
         return value
     if isinstance(value, (bytes, bytearray, memoryview)):
         return blob_part("file", None, value)
+    # a structure that contains itself, or goes on and on
+    if id(value) in above or len(above) >= _MAX_DEPTH:
+        return "[nested]"
+    above = (*above, id(value))
     if isinstance(value, Mapping):
-        kind = value.get("type")
-        if kind == "blob" and "content" in value:
-            return blob_part(value.get("modality"), value.get("mime_type"), value["content"])
+        reduced = _file_part(value) if parts else None
+        if reduced is not None:
+            return reduced
         mime_type = value.get("media_type") or value.get("mime_type") or value.get("mimeType")
         out: dict[str, Any] = {}
         for key, entry in value.items():
-            # an inline file stays as its size, a link goes
-            inline = isinstance(entry, str) and _is_base64_url(entry)
-            if kind in _LINK_PARTS and key in _LINK_KEYS and not inline:
-                continue
-            is_file = key == "file_data" or (key == "data" and (kind == "base64" or mime_type))
-            if is_file and isinstance(entry, str) and not _is_base64_url(entry):
+            is_file = key == "file_data" or (key == "data" and mime_type)
+            if is_file and isinstance(entry, str) and not entry.startswith("data:"):
                 out["size"] = _base64_size(entry)
             else:
-                out[str(key)] = scrub(entry)
+                out[str(key)] = scrub(entry, parts and key != "arguments", above)
         return out
     if isinstance(value, (list, tuple, set)):
-        return [scrub(entry) for entry in value]
+        return [scrub(entry, parts, above) for entry in value]
     dump = getattr(value, "model_dump", None)
     if callable(dump):
-        return scrub(dump(exclude_unset=True, warnings=False))
+        return scrub(dump(exclude_unset=True, warnings=False), parts, above)
     return f"[{type(value).__name__}]"
 
 
@@ -192,9 +274,9 @@ def parts_json(parts: Sequence[Mapping[str, Any]]) -> str:
     return _shrink(clean, text_part("[truncated]"))
 
 
-def value_json(value: Any) -> str:
+def value_json(value: Any, parts: bool = True) -> str:
     """Tool arguments or results: text as it is, anything else as JSON."""
-    clean = scrub(parse_arguments(value))
+    clean = scrub(parse_arguments(value), parts)
     if isinstance(clean, str):
         return clamp_text(clean, MAX_CONTENT_LENGTH - len(_CUT))
     text = _dumps(clean)

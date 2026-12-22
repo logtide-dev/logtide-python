@@ -327,7 +327,7 @@ def begin_call(
             if text:
                 attributes["gen_ai.input.messages"] = text
         if tool_arguments is not None:
-            text = safe(_content.value_json, tool_arguments)
+            text = safe(_content.value_json, tool_arguments, False)
             if text:
                 attributes["gen_ai.tool.call.arguments"] = text
     span = tracer.start_span(
