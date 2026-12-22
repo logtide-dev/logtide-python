@@ -7,6 +7,7 @@ import gzip
 import json
 import logging
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -24,7 +25,7 @@ from logtide_sdk.circuit_breaker import CircuitBreaker
 class Server:
     """``mode``: ok, down (503), hang, or a status code. ``rule`` overrides per request."""
 
-    def __init__(self) -> None:
+    def __init__(self, port: int = 0) -> None:
         self.mode: Any = "ok"
         self.rule: Any = None
         self.headers: dict[str, str] = {}
@@ -61,7 +62,7 @@ class Server:
                     with lock:
                         server.busy -= 1
 
-        self.http = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.http = ThreadingHTTPServer(("127.0.0.1", port), Handler)
         self.http.daemon_threads = True
         self.http.handle_error = lambda *a: None  # type: ignore[method-assign]
         threading.Thread(target=self.http.serve_forever, daemon=True).start()
@@ -724,3 +725,199 @@ async def test_async_idle_task_does_not_spin(server):
     assert time.process_time() - started < 0.2
     assert server.requests == 0
     await client.close()
+
+
+# ------------------------------------------- everything refused (T06, default batch)
+
+
+def test_t06_default_batch_stops_splitting_after_two_refused_batches(server, make, caplog):
+    server.mode = 400
+    client = make()
+    assert client.options.batch_size == 100
+    with caplog.at_level(logging.WARNING, logger="logtide_sdk"):
+        send(client, names(1000))
+        client.flush()
+        # two batches split up to the cap (129 requests each), eight sent once
+        assert server.requests < 300
+        first = server.requests
+        send(client, names(1000, 1000))
+        client.flush()
+        assert server.requests - first == 10
+    assert client.get_metrics().logs_dropped == 2000
+    assert client.get_metrics().circuit_breaker_trips == 0
+    warnings = [r for r in caplog.records if "refused" in r.getMessage()]
+    assert len(warnings) == 1, warnings
+
+
+def test_t06_one_accepted_batch_allows_splitting_again(server, make):
+    server.mode = 400
+    client = make(batch_size=100, flush_interval=0)
+    send(client, names(300))
+    client.flush()
+    server.mode = "ok"
+    send(client, names(100, 300))
+    client.flush()
+    server.rule = lambda sent: 400 if "m437" in sent else None
+    send(client, names(100, 400))
+    client.flush()
+    assert server.accepted == [n for n in names(200, 300) if n != "m437"]
+
+
+def test_one_bad_entry_per_batch_never_stops_the_splitting(server, make):
+    server.rule = lambda sent: 400 if any(int(n[1:]) % 100 == 37 for n in sent) else None
+    client = make(batch_size=100, flush_interval=0)
+    send(client, names(1000))
+    client.flush()
+    assert server.accepted == [n for n in names(1000) if int(n[1:]) % 100 != 37]
+    assert client.get_metrics().logs_dropped == 10
+
+
+# --------------------------------------------------------- warnings and timeouts
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_one_warning_for_a_refused_key(server, make, caplog, status):
+    server.mode = status
+    client = make(flush_interval=0)
+    with caplog.at_level(logging.WARNING, logger="logtide_sdk"):
+        for name in names(3):
+            client.info(name)
+            client.flush()
+    warnings = [r for r in caplog.records if str(status) in r.getMessage()]
+    assert len(warnings) == 1, caplog.records
+    assert "lp_k" not in warnings[0].getMessage()
+    assert client.get_metrics().logs_dropped == 3
+
+
+@pytest.mark.asyncio
+async def test_async_one_warning_for_a_refused_key(server, caplog):
+    server.mode = 401
+    client = async_client(server, flush_interval=0)
+    with caplog.at_level(logging.WARNING, logger="logtide_sdk"):
+        for name in names(3):
+            await client.info(name)
+            await client.flush()
+    assert len([r for r in caplog.records if "401" in r.getMessage()]) == 1
+    await client.close()
+
+
+class Trickle:
+    """Answers one byte every 0.2 s: no single read ever times out."""
+
+    def __init__(self) -> None:
+        self.socket = socket.socket()
+        self.socket.bind(("127.0.0.1", 0))
+        self.socket.listen(64)
+        self.url = f"http://127.0.0.1:{self.socket.getsockname()[1]}"
+        self.open = True
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self) -> None:
+        while self.open:
+            try:
+                connection, _ = self.socket.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._answer, args=(connection,), daemon=True).start()
+
+    def _answer(self, connection: socket.socket) -> None:
+        try:
+            connection.recv(65536)
+            for byte in b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}" * 4:
+                if not self.open:
+                    break
+                connection.sendall(bytes([byte]))
+                time.sleep(0.2)
+        except OSError:
+            pass
+        finally:
+            connection.close()
+
+    def close(self) -> None:
+        self.open = False
+        self.socket.close()
+
+
+def test_request_timeout_covers_the_whole_request(make):
+    trickle = Trickle()
+    try:
+        client = make(api_url=trickle.url, request_timeout_ms=600, flush_interval=0)
+        client.info("x")
+        started = time.monotonic()
+        assert client.flush(timeout=0.6) is False
+        assert time.monotonic() - started < 1.2
+        assert client.get_metrics().errors >= 1
+        assert len(client._buffer) == 1  # kept, to be sent again
+        for _ in range(10):
+            client.flush(timeout=0.05)
+        abandoned = [t for t in threading.enumerate() if t.name == "logtide-request"]
+        assert len(abandoned) <= 6  # requests given up on do not pile up
+        client._sender.queue.clear()
+    finally:
+        trickle.close()
+
+
+# ------------------------------------------------- refused connections, T18, T19
+
+
+def free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return int(probe.getsockname()[1])
+
+
+@pytest.mark.parametrize("seconds", [3])
+def test_outage_with_refused_connections(make, seconds):
+    port = free_port()  # nothing listens there yet
+    client = make(api_url=f"http://127.0.0.1:{port}", circuit_breaker_threshold=2)
+    send(client, names(2500))
+    time.sleep(seconds)
+    assert client.get_metrics().errors >= 1
+    assert client.get_metrics().logs_dropped == 0
+    back = Server(port)
+    try:
+        until(lambda: len(back.accepted) == 2500, 30)
+        assert back.accepted == names(2500)
+        assert max(back.sizes) <= 1000
+    finally:
+        client.close()
+        back.close()
+
+
+def test_t18_flush_waits_for_the_request_under_way(server, make):
+    release = threading.Event()
+    server.rule = lambda sent: release.wait(5) and None
+    client = make(batch_size=10, flush_interval=0)
+    send(client, names(25))
+    until(lambda: server.requests == 1)
+    result: list[bool] = []
+    flushing = threading.Thread(target=lambda: result.append(client.flush()))
+    flushing.start()
+    time.sleep(0.2)
+    assert flushing.is_alive()
+    release.set()
+    flushing.join(5)
+    assert result == [True]
+    assert server.accepted == names(25)
+
+
+def test_t19_a_pause_is_over_when_its_time_has_passed():
+    clock = Clock()
+    q = queue(clock)
+    q.add("a", b"a")
+    q.failure(taken(q), "retry", retry_after=30)
+    clock.now += 3600  # frozen for an hour: no timer fired
+    assert q.delay() == 0
+    assert q.take() is not None
+
+
+def test_t06_small_refused_batches_do_not_count(server, make):
+    """Two refused single entries in a row must not stop the splitting."""
+    server.rule = lambda sent: 400 if any(n.startswith("bad") for n in sent) else None
+    client = make(batch_size=100, flush_interval=0)
+    for name in ("bad1", "bad2", "bad3"):
+        client.info(name)
+        client.flush()
+    send(client, [*names(50), "bad4", *names(49, 50)])
+    client.flush()
+    assert server.accepted == names(99)
