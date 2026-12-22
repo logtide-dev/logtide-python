@@ -179,8 +179,13 @@ class AiCall:
     Also a context manager, which records an escaping exception and ends.
     """
 
-    def __init__(self, span: Any = None, capture_content: bool = False) -> None:
+    def __init__(
+        self, span: Any = None, capture_content: bool = False, operation: str = "chat"
+    ) -> None:
         self._span = span
+        self._operation = operation
+        # ends the call with what was received, for calls still open at close
+        self._finisher: Callable[[], None] | None = None
         self.capture_content = capture_content
         self._attributes: dict[str, Any] = {}
         self._exception: dict[str, str] | None = None
@@ -240,7 +245,8 @@ class AiCall:
         if isinstance(status, int):
             self._attributes["http.response.status_code"] = status
         details: dict[str, str] = {}
-        if self.capture_content:
+        # an error of an embedding can quote its input, which is never recorded
+        if self.capture_content and self._operation != "embeddings":
             details["exception.message"] = _content.clamp_text(str(error))
             stack = "".join(traceback.format_exception(type(error), error, error.__traceback__))
             details["exception.stacktrace"] = _content.clamp_text(stack)
@@ -336,7 +342,7 @@ def begin_call(
         kind=SpanKind.INTERNAL if is_tool else SpanKind.CLIENT,
         attributes=attributes,
     )
-    return AiCall(span, capture_content)
+    return AiCall(span, capture_content, operation)
 
 
 def start_ai_call(
