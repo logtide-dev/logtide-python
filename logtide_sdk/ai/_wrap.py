@@ -105,6 +105,20 @@ def _request_hook(
             safe_log(error)
             safe(call.end)
 
+    def before_parsing(request: Any, call: AiCall, kind: str) -> Any:
+        """Read the answer before a ``parse()`` helper, which may reject it."""
+        parse = getattr(request, "post_parser", None)
+        if not callable(parse):
+            return request
+
+        def read_and_parse(data: Any) -> Any:
+            safe(module.read_response, call, kind, data)
+            return parse(data)
+
+        watched = copy.copy(request)
+        watched.post_parser = read_and_parse
+        return watched
+
     if inspect.iscoroutinefunction(send):
 
         async def request_async(cast_to: Any, request: Any, **kwargs: Any) -> Any:
@@ -112,6 +126,8 @@ def _request_hook(
             if begun is None:
                 return await send(cast_to, request, **kwargs)
             call, kind, streaming = begun
+            if not streaming:
+                request = safe(before_parsing, request, call, kind) or request
             try:
                 result = await send(cast_to, request, **kwargs)
             except BaseException as error:
@@ -127,6 +143,8 @@ def _request_hook(
         if begun is None:
             return send(cast_to, request, **kwargs)
         call, kind, streaming = begun
+        if not streaming:
+            request = safe(before_parsing, request, call, kind) or request
         try:
             result = send(cast_to, request, **kwargs)
         except BaseException as error:
