@@ -741,7 +741,7 @@ async def test_async_idle_task_does_not_spin(server):
 
 def test_t06_default_batch_stops_splitting_after_two_refused_batches(server, make, caplog):
     server.mode = 400
-    client = make()
+    client = make(flush_interval=0)  # no timer: every batch is a full one
     assert client.options.batch_size == 100
     with caplog.at_level(logging.WARNING, logger="logtide_sdk"):
         send(client, names(1000))
