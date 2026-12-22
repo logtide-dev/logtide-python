@@ -365,14 +365,14 @@ def test_client_that_emits_its_own_spans(fake, streaming):
             list(result)
 
     both = own_spans_client(fake, open_telemetry={"tracer_provider": fake.provider})
-    call(wrap_anthropic(both))
+    call(wrap_anthropic(both, keep_client_telemetry=True))
     assert len(fake.spans()) == 2
     fake.exports.clear()
 
     off = own_spans_client(fake, open_telemetry=False)
     call(wrap_anthropic(off))
-    call(wrap_anthropic(both.with_options(open_telemetry=False)))
-    call(wrap_anthropic(both).with_options(open_telemetry=False))
+    call(wrap_anthropic(both))
+    call(wrap_anthropic(both, keep_client_telemetry=True).with_options(open_telemetry=False))
     assert [s.name for s in fake.spans()] == ["chat m"] * 3
 
 
