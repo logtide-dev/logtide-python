@@ -1,4 +1,3 @@
-import gzip
 import json
 import re
 import socket
@@ -47,15 +46,11 @@ def ingest_url(api_url: str) -> str:
     return f"{api_url.rstrip('/').removesuffix('/api/v1/ingest')}/api/v1/ingest"
 
 
-def request_body(entries: list[str]) -> tuple[str | bytes, dict[str, str]]:
-    """The body of one ingestion request and the headers it needs."""
+def request_body(entries: list[str]) -> str | bytes:
+    """The body of one ingestion request. Never compressed: the log route does not
+    inflate it. A large backlog is split by the queue instead (max_batch_bytes)."""
     body = '{"logs":[' + ",".join(entries) + "]}"
-    if len(body) > _COMPRESS_OVER:
-        return gzip.compress(body.encode("utf-8"), 6), {"Content-Encoding": "gzip"}
-    return (body if body.isascii() else body.encode("utf-8")), {}
-
-
-_COMPRESS_OVER = 1024 * 1024
+    return body if body.isascii() else body.encode("utf-8")
 
 
 class BaseClient:

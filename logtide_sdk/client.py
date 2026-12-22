@@ -598,15 +598,12 @@ class LogTideClient(BaseClient):
 
     def _send_logs(self, log_entries: list[LogEntry]) -> int:
         """POST one batch to /api/v1/ingest; returns how many the server rejected."""
-        body, extra = request_body(
-            [getattr(e, "_json", None) or serialise(e) for e in log_entries]
-        )
-        headers = {**self._get_headers(), **extra}
+        body = request_body([getattr(e, "_json", None) or serialise(e) for e in log_entries])
         timeout = self._timeout
 
         response = self._session.post(
             ingest_url(self.options.api_url or ""),
-            headers=headers,
+            headers=self._get_headers(),
             data=body,
             timeout=int(timeout) if timeout == int(timeout) else timeout,
         )

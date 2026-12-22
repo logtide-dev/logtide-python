@@ -34,6 +34,8 @@ class Server:
         self.bytes: list[int] = []
         self.spans: list[str] = []
         self.requests = 0
+        self.compressed_logs = 0
+        self.compressed_spans = 0
         self.busy = 0
         self.most_busy = 0
         self.release = threading.Event()
@@ -51,6 +53,14 @@ class Server:
             def do_POST(self) -> None:
                 raw = self.rfile.read(int(self.headers.get("content-length", 0)))
                 if self.headers.get("content-encoding") == "gzip":
+                    if not self.path.startswith("/v1/otlp"):
+                        # the log route of LogTide does not inflate: all is refused
+                        server.compressed_logs += 1
+                        self.send_response(400)
+                        self.send_header("content-length", "0")
+                        self.end_headers()
+                        return
+                    server.compressed_spans += 1
                     raw = gzip.decompress(raw)
                 with lock:
                     server.requests += 1
@@ -195,11 +205,43 @@ def test_t02_bodies_stay_under_the_byte_limit(server, make):
     assert max(server.bytes) <= 20_000
 
 
-def test_large_bodies_are_compressed(server, make):
+def test_a_log_body_over_1_mib_is_sent_as_it_is(server, make):
     client = make(batch_size=1000, flush_interval=0)
     send(client, names(300), a="word " * 900, b="word " * 900)
-    client.flush()
-    assert len(server.accepted) == 300
+    assert client.flush() is True
+    assert server.compressed_logs == 0
+    assert server.accepted == names(300)
+    assert max(server.bytes) > 1024 * 1024
+
+
+def test_a_batch_of_many_mb_goes_in_several_requests(server, make):
+    client = make(batch_size=1000, flush_interval=0, max_buffer_bytes=32 * 1024 * 1024)
+    send(client, names(900), **{key: "word " * 1800 for key in "ab"})  # about 16 MB
+    assert client.flush(timeout=30) is True
+    assert server.accepted == names(900)
+    assert len(server.bytes) >= 4
+    assert max(server.bytes) <= 5 * 1024 * 1024
+    assert server.compressed_logs == 0
+
+
+@pytest.mark.asyncio
+async def test_async_log_bodies_are_not_compressed(server):
+    client = async_client(server, batch_size=1000, flush_interval=0)
+    for name in names(300):
+        await client.info(name, {"a": "word " * 900, "b": "word " * 900})
+    assert await client.flush() is True
+    assert server.compressed_logs == 0
+    assert server.accepted == names(300)
+    await client.close()
+
+
+def test_large_span_bodies_may_be_compressed(server, tracing):
+    tracer = tracing.get_tracer("t")
+    for name in names(300):
+        tracer.start_span(name, attributes={"text": "word " * 3000}).end()
+    assert tracing.force_flush(10_000) is True
+    assert server.spans == names(300)
+    assert server.compressed_spans >= 1
 
 
 def test_t03_open_breaker_drops_nothing(server, make):

@@ -30,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `flush()` returns whether everything got through and accepts a timeout. `close()` keeps trying until `flush_timeout_ms` when the server is down
 - Spans are buffered and sent with the same rules as logs, replacing the OpenTelemetry batch processor. `logtide_sdk.otel.get_span_metrics()` returns their counters
 - A circular reference is written as `[circular]`
+- Log bodies are never compressed; a large backlog is split into requests of at most `max_batch_bytes`. Span bodies over 1 MiB are compressed
 - Errors are grouped by where they were thrown: stack frames now run from the throwing line outwards, at most the innermost 100. Existing error groups are made anew once after the upgrade
 - An entry over its size keeps its exception, without the raw text and losing the outermost frames first. Cause chains stop at 10
 

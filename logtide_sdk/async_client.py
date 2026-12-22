@@ -509,13 +509,11 @@ class AsyncLogTideClient(BaseClient):
             if batch is None:
                 break
             forced = False
-            body, extra = request_body(
-                [getattr(e, "_json", None) or serialise(e) for e in batch.items]
-            )
+            body = request_body([getattr(e, "_json", None) or serialise(e) for e in batch.items])
             post = functools.partial(
                 session.post,
                 ingest_url(self.options.api_url or ""),
-                headers={**self._get_headers(), **extra},
+                headers=self._get_headers(),
                 data=body,
                 timeout=remaining,
             )
@@ -658,11 +656,11 @@ class AsyncLogTideClient(BaseClient):
 
     async def _send_logs(self, logs: list[LogEntry]) -> int:
         """POST one batch to /api/v1/ingest; returns how many the server rejected."""
-        body, extra = request_body([getattr(e, "_json", None) or serialise(e) for e in logs])
+        body = request_body([getattr(e, "_json", None) or serialise(e) for e in logs])
 
         async with self._get_session().post(
             ingest_url(self.options.api_url or ""),
-            headers={**self._get_headers(), **extra},
+            headers=self._get_headers(),
             data=body,
             timeout=aiohttp.ClientTimeout(total=self._timeout),
         ) as response:
