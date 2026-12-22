@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A refused batch (`400`, `413`) is split until only the bad entry is dropped. When whole batches are refused twice in a row, the next are sent once and dropped until one is accepted
 - A request is limited to `request_timeout_ms` as a whole, also against a server that answers a byte at a time
 - The first `401` or `403` logs one warning
+- Long ids, hashes, tokens and paths were replaced by `[BASE64 DATA REMOVED]`. Now only embedded files are (`data:` URIs, or binary base64 of 4 KiB or more), with their size
+- `log.exception()` put the traceback in the message: the message is as written, the traceback is in the exception
+- Integers beyond 2^53 are sent as strings
+- The host name is sent with every entry and as `host.name` on spans; the `hostname` option changes it or turns it off
 - An entry that cannot be serialised (cycle, `NaN`, lone surrogate) costs only itself, and capture never raises
 - The async background task spun the CPU with `flush_interval=0`
 - Forked and `multiprocessing` children deliver their entries; scripts that never call `close()` do too

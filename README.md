@@ -107,6 +107,7 @@ client.close()
 | `api_key`        | `str` | **required** | Project API key (starts with `lp_`)                |
 | `batch_size`     | `int` | `100`        | Logs per request (at most 1000); a full one is sent at once |
 | `flush_interval` | `int` | `5000`       | Auto-flush interval in ms                          |
+| `hostname`       | `str` | system's     | Host name sent with every entry, `""` sends none   |
 
 ### Advanced Options
 
@@ -182,7 +183,9 @@ client = LogTideClient(
 )
 ```
 
-Base64-encoded strings (data URIs or long base64 blobs) are automatically replaced with `"[BASE64 DATA REMOVED]"`.
+Embedded files are replaced with `"[BASE64 DATA REMOVED: N bytes]"`: `data:` URIs, and base64
+of 4 KiB or more that does not decode to text. Ids, hashes, tokens and paths are kept, trimmed by
+length like any other string. Integers beyond 2^53 are sent as strings, so they keep their digits.
 
 ---
 
