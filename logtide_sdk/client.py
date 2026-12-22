@@ -70,6 +70,7 @@ class LogTideClient(BaseClient):
             debug=options.debug,
         )
         self._sender.on_fork = self._new_session
+        self._sender.deadline.on_abandon = self._new_session
 
         # Register cleanup on interpreter exit
         atexit.register(self.close)

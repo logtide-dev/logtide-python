@@ -13,6 +13,7 @@ import weakref
 from collections.abc import Callable
 from typing import Any
 
+from logtide_sdk._deadline import Deadline
 from logtide_sdk._queue import Queue
 from logtide_sdk._retry import failure_of
 from logtide_sdk.enums import CircuitState
@@ -43,6 +44,7 @@ class Sender:
 
     def _reset(self) -> None:
         self.queue = self._make_queue()
+        self.deadline = Deadline()
         self._wake = threading.Condition(threading.Lock())
         self._sending = threading.Lock()
         self._thread: threading.Thread | None = None
@@ -58,6 +60,7 @@ class Sender:
         self.queue.metrics = metrics
         self.queue.closed = self._stopping = closed
         if self.on_fork is not None:
+            self.deadline.on_abandon = self.on_fork
             self.on_fork()
         self.start()
 
@@ -94,6 +97,7 @@ class Sender:
             except RuntimeError:
                 return  # the interpreter is shutting down: close() sends
             self._thread = thread
+            self.deadline.start()
         _close_with_multiprocessing(self)
 
     # ------------------------------------------------------------- the thread
@@ -137,7 +141,8 @@ class Sender:
                 return False
             started = time.monotonic()
             try:
-                rejected = self._send(batch.items, timeout)
+                items = batch.items
+                rejected = self.deadline.call(lambda: self._send(items, timeout), timeout)
             except Exception as error:  # noqa: BLE001
                 kind, retry_after = failure_of(error)
                 if self.debug:
@@ -201,6 +206,7 @@ class Sender:
             with self.queue.lock:
                 self.queue.closed = True
                 self.queue.clear()
+            self.deadline.stop()
             with self._wake:
                 self._wake.notify_all()
 

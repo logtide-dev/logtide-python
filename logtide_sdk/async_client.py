@@ -3,6 +3,7 @@
 import asyncio
 import atexit
 import dataclasses
+import functools
 import json
 import os
 import random
@@ -22,6 +23,7 @@ except ImportError:
     )
 
 from logtide_sdk._base_client import BaseClient, ingest_url, request_body, serialise
+from logtide_sdk._deadline import Deadline
 from logtide_sdk._queue import Queue
 from logtide_sdk._retry import failure_of
 from logtide_sdk._version import SDK_NAME, VERSION
@@ -485,6 +487,7 @@ class AsyncLogTideClient(BaseClient):
         queue = self._queue
         deadline = time.monotonic() + self.options.flush_timeout_ms / 1000
         session = requests.Session()
+        guard = Deadline()
         forced = True
         while (remaining := deadline - time.monotonic()) > 0:
             batch = queue.take(forced)
@@ -494,13 +497,15 @@ class AsyncLogTideClient(BaseClient):
             body, extra = request_body(
                 [getattr(e, "_json", None) or serialise(e) for e in batch.items]
             )
+            post = functools.partial(
+                session.post,
+                ingest_url(self.options.api_url or ""),
+                headers={**self._get_headers(), **extra},
+                data=body,
+                timeout=remaining,
+            )
             try:
-                session.post(
-                    ingest_url(self.options.api_url or ""),
-                    headers={**self._get_headers(), **extra},
-                    data=body,
-                    timeout=remaining,
-                ).raise_for_status()
+                guard.call(post, remaining).raise_for_status()
             except Exception as error:
                 queue.failure(batch, *failure_of(error))
                 pause = queue.delay()
@@ -510,6 +515,7 @@ class AsyncLogTideClient(BaseClient):
             else:
                 queue.success(batch)
         queue.clear()
+        guard.stop()
         session.close()
 
     # -----------------------------------------------------------------------

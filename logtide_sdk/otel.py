@@ -229,6 +229,7 @@ class _LogTideSpanProcessor(SpanProcessor):
             request_timeout=_REQUEST_TIMEOUT,
         )
         self.sender.on_fork = self._new_session
+        self.sender.deadline.on_abandon = self._new_session
 
     def _new_session(self) -> None:
         self._session = requests.Session()
