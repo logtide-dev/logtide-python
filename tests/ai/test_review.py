@@ -180,8 +180,14 @@ async def collect():
 
 
 def loop_errors():
+    """What the loop logs about generators; a client left by another test is not ours."""
     errors: list[Any] = []
-    asyncio.get_running_loop().set_exception_handler(lambda loop, context: errors.append(context))
+
+    def handle(loop, context):
+        if "generator" in repr(context):
+            errors.append(context)
+
+    asyncio.get_running_loop().set_exception_handler(handle)
     return errors
 
 
