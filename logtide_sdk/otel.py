@@ -223,7 +223,7 @@ class _LogTideSpanProcessor(SpanProcessor):
         self._headers = {"X-API-Key": api_key, "Content-Type": "application/x-protobuf"}
         self._session = requests.Session()
         self.sender = Sender(
-            lambda: Queue(Limits(), CircuitBreaker(5, 10_000)),
+            lambda: Queue(Limits(), CircuitBreaker(5, 10_000), api_key=api_key),
             self._send,
             interval=5.0,
             request_timeout=_REQUEST_TIMEOUT,

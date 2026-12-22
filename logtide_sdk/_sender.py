@@ -51,6 +51,7 @@ class Sender:
         self._stopping = False
         self._drain_to = 0  # send everything up to this entry, full batch or not
         self._flushing = 0
+        self.idle = False  # the thread sleeps until something is logged
         self.pid = os.getpid()
 
     def after_fork(self) -> None:
@@ -79,7 +80,7 @@ class Sender:
         # after a failure the backlog goes on without a full batch
         if self.queue.waiting:
             self._drain_to = self.queue.last_seq
-        if self.queue.fresh_count >= self.queue.limits.batch_size:
+        if self.idle or self.queue.fresh_count >= self.queue.limits.batch_size:
             with self._wake:
                 self._wake.notify_all()
 
@@ -122,6 +123,15 @@ class Sender:
                 wanted = self._wanted()
                 delay = self.queue.delay() if wanted else None
                 if not wanted or delay:
+                    # no timer while nothing waits. The flag first, then the
+                    # look: a put() in between sees one of the two
+                    self.idle = True
+                    if not len(self.queue):
+                        wake.wait()
+                        self.idle = False
+                        tick = time.monotonic() + self.interval
+                        continue
+                    self.idle = False
                     waits = [w for w in (delay or None,) if w is not None]
                     if self.interval > 0:
                         waits.append(max(0.0, tick - time.monotonic()))

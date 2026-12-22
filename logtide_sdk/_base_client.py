@@ -59,7 +59,7 @@ class BaseClient:
         breaker = CircuitBreaker(
             options.circuit_breaker_threshold, options.circuit_breaker_reset_ms
         )
-        return Queue(limits, breaker)
+        return Queue(limits, breaker, api_key=options.api_key or "")
 
     def set_trace_id(self, trace_id: str | None) -> None:
         """Set trace ID for subsequent logs."""

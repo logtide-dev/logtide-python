@@ -31,6 +31,9 @@ _REFUSED_BATCH = 10
 _REFUSED_IN_A_ROW = 2
 _LATENCY_WINDOW = 100
 
+# API keys already warned about: once for logs and spans together
+_warned_keys: set[int] = set()
+
 
 @dataclass
 class Limits:
@@ -77,7 +80,9 @@ class Queue:
         limits: Limits,
         breaker: CircuitBreaker,
         clock: Callable[[], float] = time.monotonic,
+        api_key: str = "",
     ) -> None:
+        self._key = hash(api_key)  # not the key itself
         self.limits = limits
         self.breaker = breaker
         self.metrics = ClientMetrics()
@@ -96,7 +101,6 @@ class Queue:
         self._dropping = False
         self._refused_in_a_row = 0
         self._warned_refused = False
-        self._warned_key = False
 
     # ------------------------------------------------------------- content
 
@@ -250,8 +254,8 @@ class Queue:
                 self._split(batch)
             else:
                 self.metrics.logs_dropped += len(batch.records)
-                if kind == "auth" and not self._warned_key:
-                    self._warned_key = True
+                if kind == "auth" and self._key not in _warned_keys:
+                    _warned_keys.add(self._key)
                     log.warning(
                         "LogTide refused the API key: entries are dropped until it is accepted"
                         " (check api_key, HTTP 401/403)"

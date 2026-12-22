@@ -79,6 +79,7 @@ class AsyncLogTideClient(BaseClient):
         self._sending: asyncio.Lock | None = None
         self._drain_to = 0
         self._flushing = 0
+        self._idle = False  # the task sleeps until something is logged
         _unclosed.add(self)
 
         if self.options.debug:
@@ -171,7 +172,8 @@ class AsyncLogTideClient(BaseClient):
             return
 
         self._ensure_task()
-        if self._wake is not None and self._queue.fresh_count >= self._queue.limits.batch_size:
+        full = self._queue.fresh_count >= self._queue.limits.batch_size
+        if self._wake is not None and (self._idle or full):
             self._wake.set()
 
     def _prepare(self, entry: LogEntry) -> LogEntry | None:
@@ -406,6 +408,17 @@ class AsyncLogTideClient(BaseClient):
             delay = self._queue.delay() if wanted else 0.0
             if wanted and not delay:
                 await self._send_one(False, self.options.request_timeout_ms / 1000)
+                continue
+            if not wanted and not len(self._queue):  # no timer while nothing waits
+                self._idle = True
+                wake.clear()
+                waiter = asyncio.ensure_future(wake.wait())
+                try:
+                    await asyncio.wait({waiter})
+                finally:
+                    waiter.cancel()
+                    self._idle = False
+                tick = time.monotonic() + interval
                 continue
             waits = [delay] if wanted else []
             if interval > 0:
