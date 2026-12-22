@@ -12,7 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Logs lost after a server outage.** The whole buffer went in one request, which the server refuses above 1000 entries, and everything was dropped; with the circuit breaker open each batch was dropped as well. Batches are now limited in entries and bytes, kept while the server is away and delivered in order when it returns
 - A full buffer drops the oldest entries, not the newest
 - `log()` no longer sends in the calling thread, so it never waits for retries. The async client no longer sends inside `await log()`
-- A refused batch (`400`, `413`) is split until only the bad entry is dropped
+- A refused batch (`400`, `413`) is split until only the bad entry is dropped. When whole batches are refused twice in a row, the next are sent once and dropped until one is accepted
+- A request is limited to `request_timeout_ms` as a whole, also against a server that answers a byte at a time
+- The first `401` or `403` logs one warning
 - An entry that cannot be serialised (cycle, `NaN`, lone surrogate) costs only itself, and capture never raises
 - The async background task spun the CPU with `flush_interval=0`
 - Forked and `multiprocessing` children deliver their entries; scripts that never call `close()` do too

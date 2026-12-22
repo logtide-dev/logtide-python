@@ -117,7 +117,7 @@ client.close()
 | `max_batch_bytes`           | `int`                  | 5 MiB      | Most bytes in one request                         |
 | `max_retries`               | `int`                  | `30`       | Retries of one batch, about five minutes          |
 | `retry_delay_ms`            | `int`                  | `1000`     | First retry pause, doubles up to 10 s             |
-| `request_timeout_ms`        | `int`                  | `30000`    | Timeout of one request                            |
+| `request_timeout_ms`        | `int`                  | `30000`    | Longest one whole request may take                |
 | `flush_timeout_ms`          | `int`                  | `10000`    | Longest `flush()` and `close()` wait              |
 | `circuit_breaker_threshold` | `int`                  | `5`        | Failures before pausing, `0` disables             |
 | `circuit_breaker_reset_ms`  | `int`                  | `10000`    | Pause before trying again                         |
@@ -134,7 +134,10 @@ async client) sends them, oldest first, one request at a time.
 - While the server is unreachable, or answers `408`, `429` or `5xx`, the batch is kept and retried.
   `Retry-After` is obeyed. After an outage everything still buffered is delivered, in order.
 - A request refused with `400` or `413` is split until the bad entry is alone, so it costs only itself.
-  `401`, `403` and other `4xx` drop the batch.
+  After two whole batches in a row are refused, the next ones are sent once and dropped, with one
+  warning, until one is accepted.
+- `401`, `403` and other `4xx` drop the batch. A refused key is warned about once, on the
+  `logtide_sdk` logger.
 - When the buffer is full the oldest entries go. `get_metrics().logs_dropped` counts every entry lost.
 - `flush()` returns `True` when what was buffered got through, within `flush_timeout_ms`.
   `close()` flushes, then drops and counts what is left.
@@ -572,8 +575,9 @@ backend. If they reach LogTide as well, calls are counted twice.
   past that the oldest one is dropped without being exported.
 - A raw response body you read yourself (`iter_bytes`, `iter_lines`) gives a span without usage or
   response details.
-- OpenAI's `ResponsesToolRunner` takes the client as an argument: its requests use the context in
-  which they are sent, so run or iterate it inside `with_conversation`.
+- OpenAI's `ResponsesToolRunner` receives the client only when you `run()` or `iterate()` it and
+  keeps no context of its own: its requests use the one in which they are sent. Call `run()`, or
+  iterate the whole of `iterate()`, inside `with_conversation`.
 - Not recorded: the legacy completions endpoint, the Assistants, Realtime and websocket APIs,
   batches, token counting and reading back a background response.
 
