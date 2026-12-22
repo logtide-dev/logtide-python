@@ -101,24 +101,22 @@ def _follow(source: Iterator[Any], watch: _Watch) -> Iterator[Any]:
 
 
 async def _follow_async(source: AsyncIterator[Any], watch: _Watch) -> AsyncIterator[Any]:
-    try:
-        while True:
-            watch.busy += 1
-            try:
-                item = await source.__anext__()
-            except StopAsyncIteration:
-                watch.finish()
-                return
-            except BaseException as error:
-                watch.finish(error)
-                raise
-            finally:
-                watch.busy -= 1
-            watch.add(item)
-            yield item
-    finally:
-        if inspect.isasyncgen(source) and not source.ag_running:
-            await source.aclose()
+    # no closing of `source` in a `finally`: an abandoned generator is closed by
+    # the event loop, and so is this one, at the same time
+    while True:
+        watch.busy += 1
+        try:
+            item = await source.__anext__()
+        except StopAsyncIteration:
+            watch.finish()
+            return
+        except BaseException as error:
+            watch.finish(error)
+            raise
+        finally:
+            watch.busy -= 1
+        watch.add(item)
+        yield item
 
 
 def _steps(source: Iterator[Any], snapshot: Snapshot) -> Iterator[Any]:
@@ -138,17 +136,26 @@ def _steps(source: Iterator[Any], snapshot: Snapshot) -> Iterator[Any]:
 
 
 async def _steps_async(source: AsyncIterator[Any], snapshot: Snapshot) -> AsyncIterator[Any]:
-    try:
-        while True:
-            with entered(snapshot):
-                try:
-                    item = await source.__anext__()
-                except StopAsyncIteration:
-                    return
-            safe(run_steps_in, item, snapshot)
-            yield item
-    finally:
-        if inspect.isasyncgen(source) and not source.ag_running:
+    while True:
+        with entered(snapshot):
+            try:
+                item = await source.__anext__()
+            except StopAsyncIteration:
+                return
+        safe(run_steps_in, item, snapshot)
+        yield item
+
+
+def _forward_close(helper: Any, source: Any, steps: Any, snapshot: Snapshot) -> None:
+    """``runner.close()`` closes what it iterates: reach the client's own loop."""
+    close = getattr(helper, "close", None)
+    if not inspect.iscoroutinefunction(close) or not inspect.isasyncgen(source):
+        return
+
+    async def close_both() -> None:
+        await close()
+        # only when the runner did close: it does not from inside one of its tools
+        if steps.ag_frame is None and not source.ag_running:
             with entered(snapshot):
                 await source.aclose()
 
@@ -162,7 +169,9 @@ def run_steps_in(helper: Any, snapshot: Snapshot) -> None:
     if source is None:
         return
     if hasattr(source, "__anext__"):
-        helper._iterator = _steps_async(source, snapshot)
+        steps = _steps_async(source, snapshot)
+        helper._iterator = steps
+        _forward_close(helper, source, steps, snapshot)
     else:
         helper._iterator = _steps(source, snapshot)
     respond = getattr(helper, "generate_tool_call_response", None)
