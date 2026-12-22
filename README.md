@@ -226,6 +226,9 @@ Generated metadata:
 }
 ```
 
+`stacktrace` starts where the exception was thrown and runs outwards (at most the innermost 100
+frames): LogTide groups errors by it. `raw` is the usual Python traceback.
+
 ---
 
 ## Async Client

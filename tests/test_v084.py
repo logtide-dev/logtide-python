@@ -161,7 +161,7 @@ def test_serialize_exception_stackframes():
         result = serialize_exception(e)
 
     assert len(result["stacktrace"]) > 0
-    frame = result["stacktrace"][-1]
+    frame = result["stacktrace"][0]  # where it was thrown
     assert "file" in frame
     assert "function" in frame
     assert "line" in frame

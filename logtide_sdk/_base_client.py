@@ -6,14 +6,12 @@ from typing import Any
 
 from logtide_sdk._queue import Limits, Queue
 from logtide_sdk.circuit_breaker import CircuitBreaker
-
 from logtide_sdk.json_encoder import logtide_json_dumps
 from logtide_sdk.models import ClientOptions, LogEntry, PayloadLimitsOptions
 from logtide_sdk.payload_limits import apply_payload_limits
 from logtide_sdk.scope import get_current_scope
-from logtide_sdk.serialization import serialize_exception
+from logtide_sdk.serialization import outline_exception, serialize_exception
 from logtide_sdk.tracecontext import active_trace_context, generate_trace_id
-
 
 # integers beyond this lose precision in JSON readers
 _MAX_SAFE_INTEGER = 2**53
@@ -128,10 +126,20 @@ class BaseClient:
                 # TODO: replace all prints with logging
                 print(f"[LogTide] Log entry too large ({len(raw)} bytes), truncating metadata")
 
-            entry.metadata = {
-                "_truncated": True,
-                "_original_size": len(raw.encode("utf-8", "replace")),
-            }
+            self._truncate_entry(entry, len(raw.encode("utf-8", "replace")))
+
+    def _truncate_entry(self, entry: LogEntry, original_size: int) -> None:
+        """Keep of an oversized entry what still fits: the exception, losing its
+        outermost frames first, since errors are grouped by the innermost."""
+        marker: dict[str, Any] = {"_truncated": True, "_original_size": original_size}
+        exception = entry.metadata.get("exception")
+        if isinstance(exception, dict) and isinstance(exception.get("stacktrace"), list):
+            for frames in (100, 75, 50, 35, 25, 15, 10, 5, 2, 1, 0):
+                entry.metadata = {**marker, "exception": outline_exception(exception, frames)}
+                size = len(logtide_json_dumps(entry).encode("utf-8", "replace"))
+                if size <= self._payload_limits.max_log_size:
+                    return
+        entry.metadata = marker
 
     def _process_metadata_or_error(
         self, metadata_or_error: dict[str, Any] | Exception | None
