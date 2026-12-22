@@ -440,7 +440,7 @@ with with_conversation(ticket_id):
         print(stream.get_final_completion().choices[0].message.content)
 ```
 
-The wrapped client is a copy of yours, of the same class, sharing its connections. Your client is
+The wrapped client is a copy of yours, still an instance of its class, sharing its connections. Your client is
 left as it was. Sync and async clients give the same results, errors and streams as before, and
 without `configure_tracing` nothing is recorded.
 

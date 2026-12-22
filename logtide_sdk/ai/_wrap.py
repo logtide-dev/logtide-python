@@ -4,8 +4,8 @@ Every call of both official clients, helpers included, goes through
 ``client.request``, so hooking it on a copy gives one span per request. The
 helpers that send later (stream managers, tool runners, threads) are called on
 one more copy that remembers the conversation and parent span of that moment.
-The original client is never touched, and the copy is a real instance of the
-same class.
+The original client is never touched, and the copy is still an instance of its
+class, through a subclass that prepares each resource when first used.
 """
 
 from __future__ import annotations
