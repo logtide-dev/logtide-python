@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from typing import Literal
-from unittest.mock import MagicMock
+from unittest.mock import ANY, MagicMock
 
 import pytest
 from pytest_mock import MockerFixture
@@ -234,7 +234,7 @@ def test_flush_with_unjsonable_payload_and_no_trace_id(
         f"{client.options.api_url}/api/v1/ingest",
         headers=client._get_headers(),
         data=json_string,
-        timeout=30,
+        timeout=ANY,  # the time flush() has left
     )
 
 

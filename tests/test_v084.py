@@ -505,6 +505,7 @@ async def test_async_client_auth_header():
     client._session = mock_session
 
     await client.info("svc", "trigger flush")
+    await client.flush()  # log() itself never waits for the server
 
     mock_session.post.assert_called_once()
     headers = mock_session.post.call_args[1]["headers"]
