@@ -38,8 +38,9 @@ class _Watch:
         self.kind = kind
         self.reader: Any = None
         self.busy = 0  # reads in progress: a close during one settles with it
-        self.last: int | None = None
+        self.last = time.time_ns()  # of the last thing received
         self.done = False
+        call._finisher = self.abandon
 
     def follow(self) -> None:
         if self.reader is None:
@@ -159,6 +160,8 @@ def _forward_close(helper: Any, source: Any, steps: Any, snapshot: Snapshot) -> 
             with entered(snapshot):
                 await source.aclose()
 
+    helper.close = close_both
+
 
 def run_steps_in(helper: Any, snapshot: Snapshot) -> None:
     """Make a tool runner, and the streams it yields, iterate in ``snapshot``.
@@ -236,6 +239,20 @@ def _watch_response(response: Any, watch: _Watch) -> None:
         watch.body(content)
         return content
 
+    iter_raw, aiter_raw = response.iter_raw, response.aiter_raw
+
+    def stamped(*args: Any, **kwargs: Any) -> Iterator[bytes]:
+        for data in iter_raw(*args, **kwargs):
+            watch.last = time.time_ns()
+            yield data
+
+    async def astamped(*args: Any, **kwargs: Any) -> AsyncIterator[bytes]:
+        async for data in aiter_raw(*args, **kwargs):
+            watch.last = time.time_ns()
+            yield data
+
+    response.iter_raw = stamped
+    response.aiter_raw = astamped
     response.close = close
     response.aclose = aclose
     if watch.reader is None:

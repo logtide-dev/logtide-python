@@ -8,8 +8,10 @@ as a fallback for backwards compatibility, but is deprecated.
 
 from __future__ import annotations
 
+import logging
 import re
 import secrets
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -20,18 +22,22 @@ __all__ = [
     "TraceContext",
     "active_trace_context",
     "active_trace_details",
+    "close_open_spans",
     "format_traceparent",
     "generate_span_id",
     "generate_trace_id",
     "inject_traceparent",
     "parse_traceparent",
     "register_active_context_provider",
+    "register_open_span_closer",
     "register_server_span_starter",
     "register_tracer",
     "registered_tracer",
     "resolve_trace_id",
     "start_server_span",
 ]
+
+log = logging.getLogger(__name__)
 
 TRACEPARENT_HEADER = "traceparent"
 LEGACY_TRACE_HEADER = "X-Trace-ID"
@@ -148,6 +154,24 @@ def register_tracer(tracer: Any) -> None:
 def registered_tracer() -> Any:
     """The tracer set up by ``configure_tracing``, or None."""
     return _tracer
+
+
+# Ends the spans still open when the tracing SDK closes (logtide_sdk.ai).
+_open_span_closers: list[Callable[[], None]] = []
+
+
+def register_open_span_closer(closer: Callable[[], None]) -> None:
+    """Add a function that ends spans still open, run when tracing shuts down."""
+    _open_span_closers.append(closer)
+
+
+def close_open_spans() -> None:
+    """End the spans still open, so that they are exported."""
+    for closer in _open_span_closers:
+        try:
+            closer()
+        except Exception as error:  # noqa: BLE001  # shutting down must go on
+            log.debug("Could not end the open spans: %s", type(error).__name__)
 
 
 def active_trace_details() -> tuple[str | None, str | None, bool, str | None]:

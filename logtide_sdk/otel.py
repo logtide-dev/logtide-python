@@ -45,11 +45,14 @@ except ImportError as _err:  # pragma: no cover
         "Install it with: pip install logtide-sdk[otel]"
     ) from _err
 
+import atexit
 import math
+from typing import Any
 
 from logtide_sdk._version import SDK_NAME, VERSION
 from logtide_sdk.dsn import parse_dsn
 from logtide_sdk.tracecontext import (
+    close_open_spans,
     register_active_context_provider,
     register_server_span_starter,
     register_tracer,
@@ -195,6 +198,20 @@ class _ServerSpan:
             pass
 
 
+def _close_open_spans_first(provider: TracerProvider) -> None:
+    """Export the spans still open when the provider or the process shuts down."""
+    shutdown = provider.shutdown
+
+    def close_and_shut_down() -> None:
+        close_open_spans()
+        shutdown()
+
+    patched: Any = provider
+    patched.shutdown = close_and_shut_down
+    # registered after the provider's own exit hook, so it runs before it
+    atexit.register(close_open_spans)
+
+
 def configure_tracing(
     *,
     api_url: str | None = None,
@@ -242,6 +259,7 @@ def configure_tracing(
         sampler=LogTideSampler(traces_sample_rate),
     )
     provider.add_span_processor(BatchSpanProcessor(exporter))
+    _close_open_spans_first(provider)
 
     tracer = provider.get_tracer(SDK_NAME, VERSION)
     register_active_context_provider(_active_span_context)

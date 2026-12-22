@@ -51,6 +51,17 @@ def _opened(call: AiCall) -> None:
             oldest._ended = True  # dropped: never exported
 
 
+def end_open_calls() -> None:
+    """End every open call with what it has: the SDK is closing."""
+    with _open_lock:
+        calls = list(_open)
+    for call in calls:
+        safe(call._finisher or call.end)
+
+
+tracecontext.register_open_span_closer(end_open_calls)
+
+
 def _closed(call: AiCall) -> None:
     with _open_lock:
         _open.pop(call, None)
@@ -264,6 +275,7 @@ class AiCall:
         if self._ended:
             return
         self._ended = True
+        self._finisher = None
         safe(_closed, self)
         safe(self._finish, end_time)
 
