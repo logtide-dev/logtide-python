@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.13.0] - 2026-12-21
 
+### Fixed
+
+- **Logs lost after a server outage.** The whole buffer went in one request, which the server refuses above 1000 entries, and everything was dropped; with the circuit breaker open each batch was dropped as well. Batches are now limited in entries and bytes, kept while the server is away and delivered in order when it returns
+- A full buffer drops the oldest entries, not the newest
+- `log()` no longer sends in the calling thread, so it never waits for retries. The async client no longer sends inside `await log()`
+- A refused batch (`400`, `413`) is split until only the bad entry is dropped
+- An entry that cannot be serialised (cycle, `NaN`, lone surrogate) costs only itself, and capture never raises
+- The async background task spun the CPU with `flush_interval=0`
+- Forked and `multiprocessing` children deliver their entries; scripts that never call `close()` do too
+
+### Changed
+
+- Defaults: `max_buffer_size` 20000 (was 10000), `max_retries` 30 (was 3), `circuit_breaker_reset_ms` 10000 (was 30000). `circuit_breaker_threshold=0` now disables the breaker
+- New options `max_buffer_bytes`, `max_batch_bytes`, `request_timeout_ms`, `flush_timeout_ms`
+- `flush()` returns whether everything got through and accepts a timeout. `close()` keeps trying until `flush_timeout_ms` when the server is down
+- Spans are buffered and sent with the same rules as logs, replacing the OpenTelemetry batch processor. `logtide_sdk.otel.get_span_metrics()` returns their counters
+- A circular reference is written as `[circular]`
+
 ### Added
 
 - **AI calls** (`logtide_sdk.ai`): `wrap_openai` and `wrap_anthropic` return a copy of a sync or async client that records its calls as GenAI spans (model, tokens, finish reasons, errors), including streams, stream managers, tool runners, message threads and raw responses. `with_conversation` groups calls into a conversation and `start_ai_call` records any other provider or a tool your code runs

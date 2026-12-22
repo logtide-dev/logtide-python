@@ -101,26 +101,65 @@ client.close()
 
 ### Basic Options
 
-| Option           | Type  | Default      | Description                              |
-| ---------------- | ----- | ------------ | ---------------------------------------- |
-| `api_url`        | `str` | **required** | Base URL of your LogTide instance        |
-| `api_key`        | `str` | **required** | Project API key (starts with `lp_`)      |
-| `batch_size`     | `int` | `100`        | Logs per batch before an immediate flush |
-| `flush_interval` | `int` | `5000`       | Auto-flush interval in ms                |
+| Option           | Type  | Default      | Description                                        |
+| ---------------- | ----- | ------------ | -------------------------------------------------- |
+| `api_url`        | `str` | **required** | Base URL of your LogTide instance                  |
+| `api_key`        | `str` | **required** | Project API key (starts with `lp_`)                |
+| `batch_size`     | `int` | `100`        | Logs per request (at most 1000); a full one is sent at once |
+| `flush_interval` | `int` | `5000`       | Auto-flush interval in ms                          |
 
 ### Advanced Options
 
-| Option                      | Type                   | Default   | Description                                    |
-| --------------------------- | ---------------------- | --------- | ---------------------------------------------- |
-| `max_buffer_size`           | `int`                  | `10000`   | Max buffered logs; excess are silently dropped |
-| `max_retries`               | `int`                  | `3`       | Max retry attempts on send failure             |
-| `retry_delay_ms`            | `int`                  | `1000`    | Initial retry delay (doubles each attempt)     |
-| `circuit_breaker_threshold` | `int`                  | `5`       | Consecutive failures before opening circuit    |
-| `circuit_breaker_reset_ms`  | `int`                  | `30000`   | Time before testing a half-open circuit        |
-| `debug`                     | `bool`                 | `False`   | Print debug output to console                  |
-| `global_metadata`           | `dict`                 | `{}`      | Metadata merged into every log entry           |
-| `auto_trace_id`             | `bool`                 | `False`   | Auto-generate a W3C trace ID per log           |
-| `payload_limits`            | `PayloadLimitsOptions` | see below | Safeguards against oversized payloads          |
+| Option                      | Type                   | Default    | Description                                       |
+| --------------------------- | ---------------------- | ---------- | ------------------------------------------------- |
+| `max_buffer_size`           | `int`                  | `20000`    | Most entries held; past it the oldest are dropped |
+| `max_buffer_bytes`          | `int`                  | 16 MiB     | The same limit in bytes                           |
+| `max_batch_bytes`           | `int`                  | 5 MiB      | Most bytes in one request                         |
+| `max_retries`               | `int`                  | `30`       | Retries of one batch, about five minutes          |
+| `retry_delay_ms`            | `int`                  | `1000`     | First retry pause, doubles up to 10 s             |
+| `request_timeout_ms`        | `int`                  | `30000`    | Timeout of one request                            |
+| `flush_timeout_ms`          | `int`                  | `10000`    | Longest `flush()` and `close()` wait              |
+| `circuit_breaker_threshold` | `int`                  | `5`        | Failures before pausing, `0` disables             |
+| `circuit_breaker_reset_ms`  | `int`                  | `10000`    | Pause before trying again                         |
+| `debug`                     | `bool`                 | `False`    | Print debug output to console                     |
+| `global_metadata`           | `dict`                 | `{}`       | Metadata merged into every log entry              |
+| `auto_trace_id`             | `bool`                 | `False`    | Auto-generate a W3C trace ID per log              |
+| `payload_limits`            | `PayloadLimitsOptions` | see below  | Safeguards against oversized payloads             |
+
+### Delivery
+
+Logging never waits for the server: entries are buffered and a background thread (a task for the
+async client) sends them, oldest first, one request at a time.
+
+- While the server is unreachable, or answers `408`, `429` or `5xx`, the batch is kept and retried.
+  `Retry-After` is obeyed. After an outage everything still buffered is delivered, in order.
+- A request refused with `400` or `413` is split until the bad entry is alone, so it costs only itself.
+  `401`, `403` and other `4xx` drop the batch.
+- When the buffer is full the oldest entries go. `get_metrics().logs_dropped` counts every entry lost.
+- `flush()` returns `True` when what was buffered got through, within `flush_timeout_ms`.
+  `close()` flushes, then drops and counts what is left.
+- Delivery is at least once: a request that timed out may already have been stored.
+
+Scripts and workers: `close()` runs at exit, so a script can simply end; with the server down it
+waits up to `flush_timeout_ms`. A client created before `fork()` (gunicorn `--preload`, Celery
+prefork) works in the child, which starts with an empty buffer while the parent sends its own.
+Children of `multiprocessing` are flushed when they end. A process ended with `os._exit()`, or
+killed, loses what is buffered: close the client first. With Celery it is safest to do so
+explicitly:
+
+```python
+from celery.signals import worker_process_shutdown
+
+@worker_process_shutdown.connect
+def close_logtide(**kwargs):
+    client.close()
+```
+
+With the async client call `await client.close()` (or use `async with`). If you do not, what is left
+is sent at exit, without the event loop.
+
+The spans of `configure_tracing` follow the same rules (a span batch is retried, split and counted
+the same way); `get_span_metrics()` in `logtide_sdk.otel` returns their counters.
 
 ### Payload Limits
 
