@@ -1,4 +1,7 @@
 import gzip
+import json
+import re
+import socket
 from typing import Any
 
 from logtide_sdk._queue import Limits, Queue
@@ -12,9 +15,32 @@ from logtide_sdk.serialization import serialize_exception
 from logtide_sdk.tracecontext import active_trace_context, generate_trace_id
 
 
+# integers beyond this lose precision in JSON readers
+_MAX_SAFE_INTEGER = 2**53
+_LONG_NUMBER = re.compile(r"\d{16}")
+
+
+def _exact_int(digits: str) -> int | str:
+    value = int(digits)
+    return value if -_MAX_SAFE_INTEGER <= value <= _MAX_SAFE_INTEGER else digits
+
+
+def host_name(configured: str | None) -> str:
+    """The configured host name, else the system's. Empty means: send none."""
+    if configured is None:
+        try:
+            configured = socket.gethostname()
+        except OSError:
+            configured = ""
+    return configured[:255]
+
+
 def serialise(entry: LogEntry) -> str:
     """One entry as JSON that can always be encoded."""
     text = logtide_json_dumps(entry.to_dict())
+    if _LONG_NUMBER.search(text):  # rare: rewrite the big integers as strings
+        data = json.loads(text, parse_int=_exact_int)
+        text = json.dumps(data, separators=(",", ":"), ensure_ascii=False)
     return text.encode("utf-8", "replace").decode("utf-8")
 
 
