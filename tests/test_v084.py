@@ -330,14 +330,14 @@ def test_payload_limits_exclude_fields():
 
 
 def test_payload_limits_base64_removal():
-    """Long base64-looking strings must be replaced."""
+    """Embedded files must be replaced, by their size."""
     limits = PayloadLimitsOptions()
     client = make_client(payload_limits=limits)
 
-    b64 = "A" * 150  # all base64 chars, long enough to trigger detection
-    client.info("svc", "msg", {"image": b64})
+    uri = "data:image/png;base64," + "A" * 200
+    client.info("svc", "msg", {"image": uri})
 
-    assert client._buffer[0].metadata["image"] == "[BASE64 DATA REMOVED]"
+    assert client._buffer[0].metadata["image"] == "[BASE64 DATA REMOVED: 150 bytes]"
     client.close()
 
 
