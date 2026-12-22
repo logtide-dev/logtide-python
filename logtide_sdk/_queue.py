@@ -26,6 +26,9 @@ MAX_REQUEST_ENTRIES = 1000
 _MAX_PAUSE = 10.0
 _MAX_RETRY_AFTER = 300.0
 _MAX_SPLITS = 64
+# batches this large refused in full, this many in a row, stop the splitting
+_REFUSED_BATCH = 10
+_REFUSED_IN_A_ROW = 2
 _LATENCY_WINDOW = 100
 
 
@@ -46,11 +49,20 @@ class Record:
         self.item, self.data, self.seq = item, data, seq
 
 
+class Origin:
+    """One batch as first taken, shared by the pieces it is split into."""
+
+    def __init__(self, size: int) -> None:
+        self.size = size
+        self.splits = 0
+        self.pieces = 1  # not yet accepted or given up
+        self.accepted = False
+
+
 class Batch:
-    def __init__(self, records: list[Record], splits: list[int] | None = None) -> None:
+    def __init__(self, records: list[Record], origin: Origin | None = None) -> None:
         self.records = records
-        # shared by every piece of one original batch
-        self.splits = [0] if splits is None else splits
+        self.origin = Origin(len(records)) if origin is None else origin
         self.attempts = 0
         self.free = False  # forced through an open breaker: not counted as an attempt
 
@@ -82,6 +94,9 @@ class Queue:
         self._pause_until = 0.0
         self._latencies: deque[float] = deque(maxlen=_LATENCY_WINDOW)
         self._dropping = False
+        self._refused_in_a_row = 0
+        self._warned_refused = False
+        self._warned_key = False
 
     # ------------------------------------------------------------- content
 
@@ -214,6 +229,9 @@ class Queue:
                 return
             self.breaker.record_success()
             self._failures, self._pause_until = 0, 0.0
+            batch.origin.accepted = True
+            batch.origin.pieces -= 1
+            self._refused_in_a_row, self._warned_refused = 0, False
             self.metrics.logs_sent += len(batch.records) - rejected
             self.metrics.logs_dropped += rejected
             if latency_ms is not None:
@@ -221,7 +239,7 @@ class Queue:
                 self.metrics.avg_latency_ms = sum(self._latencies) / len(self._latencies)
 
     def failure(self, batch: Batch, kind: str, retry_after: float | None = None) -> None:
-        """``kind``: ``retry``, ``split`` (400, 413) or ``drop`` (other refusals)."""
+        """``kind``: ``retry``, ``split`` (400, 413), ``auth`` (401, 403) or ``drop``."""
         with self.lock:
             if not self._finish(batch):
                 return
@@ -232,6 +250,12 @@ class Queue:
                 self._split(batch)
             else:
                 self.metrics.logs_dropped += len(batch.records)
+                if kind == "auth" and not self._warned_key:
+                    self._warned_key = True
+                    log.warning(
+                        "LogTide refused the API key: entries are dropped until it is accepted"
+                        " (check api_key, HTTP 401/403)"
+                    )
 
     def _finish(self, batch: Batch) -> bool:
         if self._in_flight is not batch:
@@ -263,11 +287,22 @@ class Queue:
         # the server answered: not a failure of the connection
         self.breaker.record_success()
         self._failures, self._pause_until = 0, 0.0
-        if len(batch.records) == 1 or batch.splits[0] >= _MAX_SPLITS:
+        origin = batch.origin
+        # everything is being refused: one request each, until one is accepted
+        refusing = self._refused_in_a_row >= _REFUSED_IN_A_ROW and origin.splits == 0
+        if refusing or len(batch.records) == 1 or origin.splits >= _MAX_SPLITS:
             self.metrics.logs_dropped += len(batch.records)
+            origin.pieces -= 1
+            if refusing and not self._warned_refused:
+                self._warned_refused = True
+                log.warning(
+                    "LogTide refused whole batches (HTTP 400/413): they are dropped unsplit"
+                    " until one is accepted"
+                )
+            elif not origin.pieces and not origin.accepted and origin.size >= _REFUSED_BATCH:
+                self._refused_in_a_row += 1
             return
-        batch.splits[0] += 1
+        origin.splits += 1
+        origin.pieces += 1
         middle = len(batch.records) // 2
-        self._requeue(
-            Batch(batch.records[:middle], batch.splits), Batch(batch.records[middle:], batch.splits)
-        )
+        self._requeue(Batch(batch.records[:middle], origin), Batch(batch.records[middle:], origin))

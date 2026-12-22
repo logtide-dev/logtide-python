@@ -7,12 +7,9 @@ Retryable: network errors, 408, 429, 5xx. Permanent client errors (other
 
 from __future__ import annotations
 
-import logging
 import time
 from email.utils import parsedate_to_datetime
 from typing import Any
-
-log = logging.getLogger(__name__)
 
 __all__ = ["classify_failure", "failure_of"]
 
@@ -44,13 +41,13 @@ def _seconds(raw: Any) -> float | None:
 
 
 def failure_of(exc: Exception) -> tuple[str, float | None]:
-    """``(kind, retry_after)``: ``retry``, ``split`` (400, 413) or ``drop``."""
+    """``(kind, retry_after)``: ``retry``, ``split`` (400, 413), ``auth`` or ``drop``."""
     retryable, retry_after = classify_failure(exc)
     if retryable:
         return "retry", retry_after
     status, _ = _status_and_headers(exc)
     if status in (401, 403):
-        log.debug("LogTide refused the API key (%s)", status)
+        return "auth", None
     return ("split" if status in (400, 413) else "drop"), None
 
 
