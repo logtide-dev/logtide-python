@@ -52,6 +52,7 @@ from typing import Any
 
 import requests
 
+from logtide_sdk._base_client import host_name
 from logtide_sdk._queue import Limits, Queue
 from logtide_sdk._sender import Sender
 from logtide_sdk._version import SDK_NAME, VERSION
@@ -305,6 +306,7 @@ def configure_tracing(
     service: str,
     environment: str | None = None,
     release: str | None = None,
+    hostname: str | None = None,
     traces_sample_rate: float = 1.0,
     set_global: bool = True,
 ) -> TracerProvider:
@@ -333,6 +335,8 @@ def configure_tracing(
         attributes["deployment.environment"] = environment
     if release is not None:
         attributes["service.version"] = release
+    if name := host_name(hostname):
+        attributes["host.name"] = name
 
     provider = TracerProvider(
         resource=Resource.create(attributes),

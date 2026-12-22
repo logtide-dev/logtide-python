@@ -71,6 +71,7 @@ class BaseClient:
         self._payload_limits = options.payload_limits or PayloadLimitsOptions()
         self._trace_id: str | None = None
         self._closed = False
+        self._hostname = host_name(options.hostname)
 
     def _make_queue(self) -> Queue:
         options = self.options
@@ -94,6 +95,15 @@ class BaseClient:
     def get_trace_id(self) -> str | None:
         """Return the current trace ID."""
         return self._trace_id
+
+    def _stamp_hostname(self, entry: LogEntry) -> None:
+        """Top level ``hostname``, and in the metadata for servers before 1.10,
+        which strip the former. One the caller put in the metadata wins."""
+        if not self._hostname:
+            return
+        entry.metadata = {"hostname": self._hostname, **entry.metadata}
+        name = entry.metadata["hostname"]
+        entry.hostname = name[:255] if isinstance(name, str) and name else self._hostname
 
     def _get_headers(self) -> dict[str, str]:
         """Return HTTP headers for all API requests."""

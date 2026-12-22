@@ -190,6 +190,8 @@ class LogTideClient(BaseClient):
         if self.options.global_metadata:
             entry.metadata = {**self.options.global_metadata, **entry.metadata}
 
+        self._stamp_hostname(entry)
+
         # Stamp SDK identity (spec 003 §3); caller-provided value wins
         if "sdk" not in entry.metadata:
             entry.metadata["sdk"] = {"name": SDK_NAME, "version": VERSION}

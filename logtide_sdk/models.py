@@ -31,6 +31,7 @@ class LogEntry:
     trace_id: str | None = None
     span_id: str | None = None
     session_id: str | None = None
+    hostname: str | None = None
 
     def __post_init__(self) -> None:
         """Initialize default values."""
@@ -54,6 +55,8 @@ class LogEntry:
             result["span_id"] = self.span_id
         if self.session_id is not None:
             result["session_id"] = self.session_id
+        if self.hostname:
+            result["hostname"] = self.hostname
         return result
 
 
@@ -84,6 +87,7 @@ class ClientOptions:
     max_batch_bytes: int = 5 * 1024 * 1024
     request_timeout_ms: int = 30_000
     flush_timeout_ms: int = 10_000
+    hostname: str | None = None  # None: the system's; "": send none
 
     def __post_init__(self) -> None:
         if self.dsn:
