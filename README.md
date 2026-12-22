@@ -146,17 +146,9 @@ async client) sends them, oldest first, one request at a time.
 Scripts and workers: `close()` runs at exit, so a script can simply end; with the server down it
 waits up to `flush_timeout_ms`. A client created before `fork()` (gunicorn `--preload`, Celery
 prefork) works in the child, which starts with an empty buffer while the parent sends its own.
-Children of `multiprocessing` are flushed when they end. A process ended with `os._exit()`, or
-killed, loses what is buffered: close the client first. With Celery it is safest to do so
-explicitly:
-
-```python
-from celery.signals import worker_process_shutdown
-
-@worker_process_shutdown.connect
-def close_logtide(**kwargs):
-    client.close()
-```
+Children of `multiprocessing` are flushed when they end, and so are Celery's prefork workers, on
+their `worker_process_shutdown` signal: nothing to add to your app. A process ended with
+`os._exit()`, or killed, loses what is buffered: close the client first.
 
 With the async client call `await client.close()` (or use `async with`). If you do not, what is left
 is sent at exit, without the event loop.

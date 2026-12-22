@@ -968,3 +968,35 @@ def test_one_warning_for_logs_and_spans_together(server, make, tracing, caplog):
         make_spans(tracing, 3)
         tracing.force_flush(3000)
     assert len([r for r in caplog.records if "API key" in r.getMessage()]) == 1
+
+
+def test_celery_pool_workers_flush_on_their_shutdown_signal(server, make, monkeypatch):
+    """Celery's prefork children leave through ``os._exit``: no atexit, no finalizer.
+
+    What they do run is the ``worker_process_shutdown`` signal. The real worker
+    is exercised on Linux; here a stand-in for ``celery.signals``.
+    """
+    from types import ModuleType
+
+    from logtide_sdk import _sender
+
+    receivers: list[Any] = []
+
+    class Signal:
+        def connect(self, receiver: Any, weak: bool = True) -> None:
+            assert weak is False
+            receivers.append(receiver)
+
+    module = ModuleType("celery.signals")
+    module.worker_process_shutdown = Signal()  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "celery.signals", module)
+    monkeypatch.setattr(_sender, "_celery_connected", False)
+
+    first = make(flush_interval=600_000)
+    second = make(flush_interval=600_000)
+    first.info("a")
+    second.info("b")
+    assert server.accepted == []
+    assert len(receivers) == 1
+    receivers[0](sender=None, pid=1, exitcode=0)
+    assert sorted(server.accepted) == ["a", "b"]

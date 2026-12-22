@@ -100,6 +100,7 @@ class Sender:
             self._thread = thread
             self.deadline.start()
         _close_with_multiprocessing(self)
+        _flush_on_celery_shutdown()
 
     # ------------------------------------------------------------- the thread
 
@@ -241,8 +242,34 @@ if hasattr(os, "register_at_fork"):  # POSIX only; Windows has no fork()
     os.register_at_fork(after_in_child=_after_fork)  # type: ignore[attr-defined,unused-ignore]
 
 
+_celery_connected = False
+
+
+def _flush_on_celery_shutdown() -> None:
+    """Celery's prefork workers leave through ``os._exit`` without running any
+    finalizer: what they do run is this signal."""
+    global _celery_connected
+    signals = sys.modules.get("celery.signals")
+    if signals is None or _celery_connected:
+        return
+    try:
+        signals.worker_process_shutdown.connect(_flush_all, weak=False)
+        _celery_connected = True
+    except Exception:  # noqa: BLE001, S110
+        pass
+
+
+def _flush_all(**kwargs: Any) -> None:
+    for sender in list(_senders):
+        try:
+            if len(sender.queue):
+                sender.flush(10)
+        except Exception:  # noqa: BLE001, S110
+            pass
+
+
 def _close_with_multiprocessing(sender: Sender) -> None:
-    """Children of ``multiprocessing`` and of Celery's ``billiard`` leave through
+    """Processes started with ``multiprocessing`` or ``billiard`` leave through
     ``os._exit``, which skips ``atexit``: register with their own exit hooks."""
     for library in ("multiprocessing", "billiard"):
         module = sys.modules.get(library)
