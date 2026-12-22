@@ -14,7 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Extras `openai` (`>=1.92.0`) and `anthropic` (`>=0.60.0`). The spans need the `otel` extra and `configure_tracing`; without it the wrapped clients record nothing
 - `tracecontext.register_tracer()` and `registered_tracer()`
 
-Recent `anthropic` clients create their own spans: turn them off with `open_telemetry=False` or `ANTHROPIC_OPEN_TELEMETRY=false`, or every call is counted twice. See the README.
+- Recent `anthropic` clients create their own spans: the wrapped client has them turned off, tool runner spans included, so calls are not counted twice. `keep_client_telemetry=True` leaves them on
+- Calls still open when `provider.shutdown()` runs or the process exits are exported with what was received
 
 ## [0.12.0] - 2026-12-17
 

@@ -433,8 +433,7 @@ from logtide_sdk.otel import configure_tracing
 configure_tracing(dsn='https://lp_your_api_key_here@logs.example.com', service='support-bot')
 
 openai_client = wrap_openai(OpenAI())
-# open_telemetry=False: see "Clients with their own spans" below
-claude = wrap_anthropic(Anthropic(open_telemetry=False))
+claude = wrap_anthropic(Anthropic())
 
 with with_conversation(ticket_id):
     with openai_client.chat.completions.stream(model='gpt-4o', messages=messages) as stream:
@@ -465,6 +464,7 @@ wrap_openai(
     conversation_id='abc',     # for every call of this client; with_conversation() wins over it
     provider='groq',           # for OpenAI or Anthropic compatible providers
     scope=scope,               # parent span, from logtide_sdk.Scope
+    keep_client_telemetry=False,  # see "Clients with their own spans"
 )
 ```
 
@@ -478,8 +478,9 @@ Content is off by default. With it off, a failed call records the error type and
 never the provider's message, which can quote the prompt.
 
 With `capture_content=True` messages and system instructions are recorded in the OpenTelemetry
-GenAI shape. Images, audio and documents are replaced by their type and size, and their links are
-left out, also inside tool results. A URL written in ordinary text stays. The input of an embedding
+GenAI shape. Images, audio, documents and embedded MCP resources are replaced by their type and
+size, and their links are left out, also inside tool results. A URL written in ordinary text or in
+the arguments of a tool stays. Errors of embedding calls are recorded without their message. The input of an embedding
 is never recorded. Each attribute is kept under 10 240 characters: the oldest messages are dropped
 first, then long strings are shortened.
 
@@ -511,16 +512,23 @@ An exception that leaves the `with` block is recorded and raised again. Without 
 
 ### Clients with their own spans
 
-Recent versions of the `anthropic` client create their own OpenTelemetry spans, and
-`configure_tracing` sends them to LogTide as well, so a wrapped client would count every call
-twice. Turn the client's spans off with `Anthropic(open_telemetry=False)`,
-`client.with_options(open_telemetry=False)` or the environment variable
-`ANTHROPIC_OPEN_TELEMETRY=false`. To keep the client's spans instead, do not wrap it.
+Recent versions of the `anthropic` client create their own OpenTelemetry spans, which
+`configure_tracing` would send to LogTide too, counting every call twice. `wrap_anthropic` turns
+them off on the client it returns. Your own client keeps them.
+
+This includes the spans of the client's tool runner (the run and each tool it executes): nothing is
+recorded in their place. To see the tools, record them yourself with
+`start_ai_call(operation='execute_tool', tool_name=...)`.
+
+With `keep_client_telemetry=True` the client's spans stay on, for example when they go to another
+backend. If they reach LogTide as well, calls are counted twice.
 
 ### Limits
 
 - A stream span ends when the stream is read to the end, fails or is closed. A stream left with
-  `break` and never closed ends when Python collects it: use `with` to end it at once.
+  `break` and never closed ends when Python collects it, at the latest when `provider.shutdown()`
+  is called or the process exits, with the time of the last data received. Use `with` to end it at
+  once.
 - A call whose coroutine is never awaited records nothing. At most 1000 calls can be open at once:
   past that the oldest one is dropped without being exported.
 - A raw response body you read yourself (`iter_bytes`, `iter_lines`) gives a span without usage or
