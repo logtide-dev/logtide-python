@@ -42,6 +42,8 @@ class Server:
 
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+            # or each answer waits 40 ms on Linux for the client's delayed ACK
+            disable_nagle_algorithm = True
 
             def log_message(self, format: str, *args: Any) -> None:
                 pass
@@ -99,6 +101,13 @@ class Server:
         self.release.set()
         self.http.shutdown()
         self.http.server_close()
+
+
+@pytest.fixture(autouse=True)
+def fresh_warnings():
+    from logtide_sdk import _queue
+
+    _queue._warned_keys.clear()
 
 
 @pytest.fixture
@@ -841,6 +850,7 @@ class Trickle:
 def test_request_timeout_covers_the_whole_request(make):
     trickle = Trickle()
     try:
+        before = set(threading.enumerate())  # other tests' clients have their own
         client = make(api_url=trickle.url, request_timeout_ms=600, flush_interval=0)
         client.info("x")
         started = time.monotonic()
@@ -850,7 +860,8 @@ def test_request_timeout_covers_the_whole_request(make):
         assert len(client._buffer) == 1  # kept, to be sent again
         for _ in range(10):
             client.flush(timeout=0.05)
-        abandoned = [t for t in threading.enumerate() if t.name == "logtide-request"]
+        new = set(threading.enumerate()) - before
+        abandoned = [t for t in new if t.name == "logtide-request"]
         assert len(abandoned) <= 6  # requests given up on do not pile up
         client._sender.queue.clear()
     finally:
@@ -921,3 +932,39 @@ def test_t06_small_refused_batches_do_not_count(server, make):
     send(client, [*names(50), "bad4", *names(49, 50)])
     client.flush()
     assert server.accepted == names(99)
+
+
+def test_idle_client_keeps_no_timer_running(server, make):
+    client = make(flush_interval=100)
+    until(lambda: client._sender.idle)
+    time.sleep(0.3)
+    assert client._sender.idle  # not woken by any interval
+    client.info("after a quiet while")
+    until(lambda: server.accepted == ["after a quiet while"], 3)
+    until(lambda: client._sender.idle, 3)
+
+
+@pytest.mark.asyncio
+async def test_async_idle_client_keeps_no_timer_running(server):
+    client = async_client(server, flush_interval=50)
+    await client.start()
+    await asyncio.sleep(0.2)
+    assert client._idle
+    await client.info("after a quiet while")
+    for _ in range(150):
+        if server.accepted:
+            break
+        await asyncio.sleep(0.02)
+    assert server.accepted == ["after a quiet while"]
+    await client.close()
+
+
+def test_one_warning_for_logs_and_spans_together(server, make, tracing, caplog):
+    server.mode = 401
+    client = make(flush_interval=0, api_key="k")  # the key the spans use
+    with caplog.at_level(logging.WARNING, logger="logtide_sdk"):
+        client.info("x")
+        client.flush()
+        make_spans(tracing, 3)
+        tracing.force_flush(3000)
+    assert len([r for r in caplog.records if "API key" in r.getMessage()]) == 1
