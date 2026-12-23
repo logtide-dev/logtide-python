@@ -161,7 +161,7 @@ def test_serialize_exception_stackframes():
         result = serialize_exception(e)
 
     assert len(result["stacktrace"]) > 0
-    frame = result["stacktrace"][-1]
+    frame = result["stacktrace"][0]  # where it was thrown
     assert "file" in frame
     assert "function" in frame
     assert "line" in frame
@@ -330,14 +330,14 @@ def test_payload_limits_exclude_fields():
 
 
 def test_payload_limits_base64_removal():
-    """Long base64-looking strings must be replaced."""
+    """Embedded files must be replaced, by their size."""
     limits = PayloadLimitsOptions()
     client = make_client(payload_limits=limits)
 
-    b64 = "A" * 150  # all base64 chars, long enough to trigger detection
-    client.info("svc", "msg", {"image": b64})
+    uri = "data:image/png;base64," + "A" * 200
+    client.info("svc", "msg", {"image": uri})
 
-    assert client._buffer[0].metadata["image"] == "[BASE64 DATA REMOVED]"
+    assert client._buffer[0].metadata["image"] == "[BASE64 DATA REMOVED: 150 bytes]"
     client.close()
 
 
@@ -505,6 +505,7 @@ async def test_async_client_auth_header():
     client._session = mock_session
 
     await client.info("svc", "trigger flush")
+    await client.flush()  # log() itself never waits for the server
 
     mock_session.post.assert_called_once()
     headers = mock_session.post.call_args[1]["headers"]

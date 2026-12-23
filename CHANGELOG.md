@@ -5,6 +5,45 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.13.0] - 2026-12-23
+
+### Fixed
+
+- **Logs lost after a server outage.** The whole buffer went in one request, which the server refuses above 1000 entries, and everything was dropped; with the circuit breaker open each batch was dropped as well. Batches are now limited in entries and bytes, kept while the server is away and delivered in order when it returns
+- A full buffer drops the oldest entries, not the newest
+- `log()` no longer sends in the calling thread, so it never waits for retries. The async client no longer sends inside `await log()`
+- A refused batch (`400`, `413`) is split until only the bad entry is dropped. When whole batches are refused twice in a row, the next are sent once and dropped until one is accepted
+- A request is limited to `request_timeout_ms` as a whole, also against a server that answers a byte at a time
+- The first `401` or `403` logs one warning
+- Long ids, hashes, tokens and paths were replaced by `[BASE64 DATA REMOVED]`. Now only embedded files are (`data:` URIs, or binary base64 of 4 KiB or more), with their size
+- `log.exception()` put the traceback in the message: the message is as written, the traceback is in the exception
+- Integers beyond 2^53 are sent as strings
+- The host name is sent with every entry and as `host.name` on spans; the `hostname` option changes it or turns it off
+- An entry that cannot be serialised (cycle, `NaN`, lone surrogate) costs only itself, and capture never raises
+- The async background task spun the CPU with `flush_interval=0`
+- Forked and `multiprocessing` children deliver their entries; scripts that never call `close()` do too
+
+### Changed
+
+- Defaults: `max_buffer_size` 20000 (was 10000), `max_retries` 30 (was 3), `circuit_breaker_reset_ms` 10000 (was 30000). `circuit_breaker_threshold=0` now disables the breaker
+- New options `max_buffer_bytes`, `max_batch_bytes`, `request_timeout_ms`, `flush_timeout_ms`
+- `flush()` returns whether everything got through and accepts a timeout. `close()` keeps trying until `flush_timeout_ms` when the server is down
+- Spans are buffered and sent with the same rules as logs, replacing the OpenTelemetry batch processor. `logtide_sdk.otel.get_span_metrics()` returns their counters
+- A circular reference is written as `[circular]`
+- Log bodies are never compressed; a large backlog is split into requests of at most `max_batch_bytes`. Span bodies over 1 MiB are compressed
+- Errors are grouped by where they were thrown: stack frames now run from the throwing line outwards, at most the innermost 100. Existing error groups are made anew once after the upgrade
+- An entry over its size keeps its exception, without the raw text and losing the outermost frames first. Cause chains stop at 10
+
+### Added
+
+- **AI calls** (`logtide_sdk.ai`): `wrap_openai` and `wrap_anthropic` return a copy of a sync or async client that records its calls as GenAI spans (model, tokens, finish reasons, errors), including streams, stream managers, tool runners, message threads and raw responses. `with_conversation` groups calls into a conversation and `start_ai_call` records any other provider or a tool your code runs
+- Prompts, answers, tool arguments and error messages are recorded only with `capture_content=True`
+- Extras `openai` (`>=1.92.0`) and `anthropic` (`>=0.60.0`). The spans need the `otel` extra and `configure_tracing`; without it the wrapped clients record nothing
+- `tracecontext.register_tracer()` and `registered_tracer()`
+
+- Recent `anthropic` clients create their own spans: the wrapped client has them turned off, tool runner spans included, so calls are not counted twice. `keep_client_telemetry=True` leaves them on
+- Calls still open when `provider.shutdown()` runs or the process exits are exported with what was received
+
 ## [0.12.0] - 2026-12-17
 
 ### Added

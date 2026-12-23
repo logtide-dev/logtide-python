@@ -1,13 +1,18 @@
 """Async LogTide SDK client using aiohttp."""
 
 import asyncio
+import atexit
 import dataclasses
+import functools
 import json
+import os
 import random
 import time
+import weakref
 from collections.abc import Callable
-from threading import Lock as ThreadingLock
 from typing import Any
+
+import requests
 
 try:
     import aiohttp
@@ -17,13 +22,12 @@ except ImportError:
         "Install it with: pip install logtide-sdk[async]"
     )
 
-from logtide_sdk._base_client import BaseClient
-from logtide_sdk._retry import classify_failure
+from logtide_sdk._base_client import BaseClient, ingest_url, request_body, serialise
+from logtide_sdk._deadline import Deadline
+from logtide_sdk._queue import Queue
+from logtide_sdk._retry import failure_of
 from logtide_sdk._version import SDK_NAME, VERSION
-from logtide_sdk.circuit_breaker import CircuitBreaker
 from logtide_sdk.enums import CircuitState, LogLevel
-from logtide_sdk.exceptions import CircuitBreakerOpenError
-from logtide_sdk.json_encoder import logtide_json_dumps
 from logtide_sdk.models import (
     AggregatedStatsOptions,
     AggregatedStatsResponse,
@@ -64,21 +68,27 @@ class AsyncLogTideClient(BaseClient):
         """
         super().__init__(options=options)
 
-        self._buffer: list[LogEntry] = []
-        self._buffer_lock: asyncio.Lock | None = None  # created lazily in first async call
-        self._metrics_lock = ThreadingLock()
-        self._metrics = ClientMetrics()
-        self._circuit_breaker = CircuitBreaker(
-            threshold=options.circuit_breaker_threshold,
-            reset_timeout_ms=options.circuit_breaker_reset_ms,
-        )
-        self._latency_window: list[float] = []
-        self._session: aiohttp.ClientSession | None = None
-        self._flush_task: Any | None = None  # asyncio.Task[None]
         self._closed = False
+        self._session: aiohttp.ClientSession | None = None
+        self._queue: Queue = self._make_queue()
+        # the longest the request under way may take (flush() shortens it)
+        self._timeout = options.request_timeout_ms / 1000
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._flush_task: asyncio.Task[None] | None = None
+        self._wake: asyncio.Event | None = None
+        self._sending: asyncio.Lock | None = None
+        self._drain_to = 0
+        self._flushing = 0
+        self._idle = False  # the task sleeps until something is logged
+        _unclosed.add(self)
 
         if self.options.debug:
             print(f"[LogTide] Async client initialized: {options.api_url}")
+
+    @property
+    def _buffer(self) -> list[LogEntry]:
+        """The entries waiting to be sent (read only, for tests and debugging)."""
+        return self._queue.items()
 
     # -----------------------------------------------------------------------
     # Lifecycle
@@ -90,10 +100,8 @@ class AsyncLogTideClient(BaseClient):
         Only needed when not using the async context manager.
         """
         # Eagerly create the session so concurrent callers don't race on first use.
-        if self._session is None or self._session.closed:
-            self._session = aiohttp.ClientSession()
-        if self.options.flush_interval > 0 and self._flush_task is None:
-            self._flush_task = asyncio.create_task(self._flush_loop())
+        self._get_session()
+        self._ensure_task()
 
     async def __aenter__(self) -> "AsyncLogTideClient":
         await self.start()
@@ -103,25 +111,32 @@ class AsyncLogTideClient(BaseClient):
         await self.close()
 
     async def close(self) -> None:
-        """Cancel the flush loop, flush remaining logs, and close the HTTP session."""
+        """Flush (within ``flush_timeout_ms``), stop sending and close the session.
+
+        What could not be delivered is counted as dropped. Safe to call twice.
+        """
         if self._closed:
             return
 
         # Set _closed immediately so new log() calls are rejected from this point.
-        # We then drain the buffer directly, bypassing the _closed guard in flush().
         self._closed = True
+        self._ensure_loop()
+        try:
+            await self._drain(self.options.flush_timeout_ms / 1000)
+        finally:
+            task, self._flush_task = self._flush_task, None
+            if task is not None:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+            self._queue.closed = True
+            self._queue.clear()
+            _unclosed.discard(self)
 
-        if self._flush_task is not None:
-            self._flush_task.cancel()
-            try:
-                await self._flush_task
-            except asyncio.CancelledError:
-                pass
-
-        await self._drain()
-
-        if self._session is not None and not self._session.closed:
-            await self._session.close()
+            if self._session is not None and not self._session.closed:
+                await self._session.close()
 
         if self.options.debug:
             print("[LogTide] Async client closed")
@@ -132,18 +147,43 @@ class AsyncLogTideClient(BaseClient):
 
     async def log(self, entry: LogEntry) -> None:
         """
-        Buffer a log entry. Silently drops when buffer is full.
+        Buffer a log entry. Never waits for the network and never raises: when
+        the buffer is full the oldest entry is dropped and counted.
 
         Args:
             entry: Pre-built log entry
         """
         if self._is_logging_disabled():
+            if self._closed:
+                self._queue.drop()
             return
 
+        try:
+            prepared = self._prepare(entry)
+            if prepared is None:
+                return
+            data = serialise(prepared)
+            prepared._json = data  # type: ignore[attr-defined]
+            self._queue.add(prepared, data.encode("utf-8"))
+        except Exception as error:
+            self._queue.drop()
+            if self.options.debug:
+                print(f"[LogTide] Entry dropped: {type(error).__name__}")
+            return
+
+        self._ensure_task()
+        full = self._queue.fresh_count >= self._queue.limits.batch_size
+        if self._wake is not None and (self._idle or full):
+            self._wake.set()
+
+    def _prepare(self, entry: LogEntry) -> LogEntry | None:
+        """The entry as it is sent, or None when a hook or sampling drops it."""
         self._pin_trace_id_to_entry(entry)
 
         if self.options.global_metadata:
             entry.metadata = {**self.options.global_metadata, **entry.metadata}
+
+        self._stamp_hostname(entry)
 
         # Stamp SDK identity (spec 003 §3); caller-provided value wins
         if "sdk" not in entry.metadata:
@@ -159,31 +199,15 @@ class AsyncLogTideClient(BaseClient):
                     print(f"[LogTide] before_send raised, keeping entry: {hook_error}")
             else:
                 if result is None:
-                    return
+                    return None
                 entry = result
 
         # Sampling (applied after before_send, spec 005 §5)
         if self.options.sample_rate < 1.0 and random.random() > self.options.sample_rate:
-            return
+            return None
 
         self._apply_payload_limits(entry)
-
-        should_flush = False
-        if self._buffer_lock is None:
-            self._buffer_lock = asyncio.Lock()
-        async with self._buffer_lock:
-            if len(self._buffer) >= self.options.max_buffer_size:
-                if self.options.debug:
-                    print(f"[LogTide] Buffer full, dropping log: {entry.message}")
-                with self._metrics_lock:
-                    self._metrics.logs_dropped += 1
-                return
-            self._buffer.append(entry)
-            if len(self._buffer) >= self.options.batch_size:
-                should_flush = True
-
-        if should_flush:
-            await self.flush()
+        return entry
 
     def _resolve_call(
         self,
@@ -328,23 +352,184 @@ class AsyncLogTideClient(BaseClient):
     # Flush & send
     # -----------------------------------------------------------------------
 
-    async def flush(self) -> None:
-        """Flush all buffered logs to the LogTide API. No-op after close()."""
+    async def flush(self, timeout: float | None = None) -> bool:
+        """Send what is buffered now, trying at least once. No-op after close().
+
+        Returns within ``timeout`` seconds (``flush_timeout_ms`` by default), True
+        when everything buffered at the call was accepted by the server.
+        """
         if self._closed:
+            return False
+        if timeout is None:
+            timeout = self.options.flush_timeout_ms / 1000
+        self._ensure_loop()
+        return await self._drain(timeout)
+
+    def _after_fork(self) -> None:
+        self._queue = self._make_queue()
+        self._session = self._loop = self._flush_task = None
+
+    # -- sending ------------------------------------------------------------
+
+    def _ensure_loop(self) -> None:
+        """Tasks, locks and sessions belong to one event loop: renew them on another."""
+        loop = asyncio.get_running_loop()
+        if loop is self._loop:
             return
-        await self._drain()
+        if self._loop is not None:
+            self._session = None
+        self._loop, self._flush_task = loop, None
+        self._wake, self._sending = asyncio.Event(), asyncio.Lock()
 
-    async def _drain(self) -> None:
-        """Drain the buffer unconditionally (used internally, including during close)."""
-        if self._buffer_lock is None:
-            self._buffer_lock = asyncio.Lock()
-        async with self._buffer_lock:
-            if not self._buffer:
-                return
-            logs_to_send = self._buffer[:]
-            self._buffer.clear()
+    def _ensure_task(self) -> None:
+        self._ensure_loop()
+        if self._closed or (self._flush_task is not None and not self._flush_task.done()):
+            return
+        self._flush_task = asyncio.get_running_loop().create_task(self._flush_loop())
 
-        await self._send_logs_with_retry(logs_to_send)
+    def _wanted(self) -> bool:
+        queue = self._queue
+        head = queue.head()
+        return not self._flushing and (
+            queue.waiting
+            or queue.fresh_count >= queue.limits.batch_size
+            or (head is not None and head <= self._drain_to)
+        )
+
+    async def _flush_loop(self) -> None:
+        """Send full batches as they come, the rest every ``flush_interval``."""
+        interval = self.options.flush_interval / 1000
+        tick = time.monotonic() + interval
+        wake = self._wake
+        assert wake is not None
+        while True:
+            if interval > 0 and time.monotonic() >= tick:
+                self._drain_to = self._queue.last_seq
+                tick = time.monotonic() + interval
+            wanted = self._wanted()
+            delay = self._queue.delay() if wanted else 0.0
+            if wanted and not delay:
+                await self._send_one(False, self.options.request_timeout_ms / 1000)
+                continue
+            if not wanted and not len(self._queue):  # no timer while nothing waits
+                self._idle = True
+                wake.clear()
+                waiter = asyncio.ensure_future(wake.wait())
+                try:
+                    await asyncio.wait({waiter})
+                finally:
+                    waiter.cancel()
+                    self._idle = False
+                tick = time.monotonic() + interval
+                continue
+            waits = [delay] if wanted else []
+            if interval > 0:
+                waits.append(max(0.0, tick - time.monotonic()))
+            wake.clear()
+            if self._wanted() and not self._queue.delay():
+                continue
+            # not asyncio.wait_for: before 3.12 it can swallow a cancellation
+            waiter = asyncio.ensure_future(wake.wait())
+            try:
+                await asyncio.wait({waiter}, timeout=min(waits) if waits else None)
+            finally:
+                waiter.cancel()
+
+    async def _send_one(self, forced: bool, timeout: float) -> bool:
+        assert self._sending is not None
+        if self._sending.locked():
+            return False  # one request at a time: the caller comes back
+        await self._sending.acquire()
+        try:
+            batch = self._queue.take(forced)
+            if batch is None:
+                return False
+            self._timeout = timeout
+            started = time.monotonic()
+            try:
+                rejected = await self._send_logs(batch.items)  # aiohttp times out
+            except Exception as error:
+                kind, retry_after = failure_of(error)
+                if self.options.debug:
+                    print(f"[LogTide] Send failed ({kind}): {type(error).__name__}: {error}")
+                self._queue.failure(batch, kind, retry_after)
+                if kind == "retry":
+                    self._drain_to = self._queue.last_seq
+            except BaseException:
+                self._queue.failure(batch, "retry")
+                raise
+            else:
+                latency = (time.monotonic() - started) * 1000
+                count = rejected if isinstance(rejected, int) else 0
+                self._queue.success(batch, count, latency)
+            return True
+        finally:
+            self._sending.release()
+
+    async def _drain(self, timeout: float) -> bool:
+        """Send what is buffered, also during close()."""
+        queue = self._queue
+        target, dropped = queue.last_seq, queue.metrics.logs_dropped
+        deadline = time.monotonic() + timeout
+        self._flushing += 1
+        try:
+            forced = True
+            while (head := queue.head()) is not None and head <= target:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                if not forced:
+                    if queue.breaker.state == CircuitState.OPEN:
+                        return False
+                    pause = queue.delay()
+                    if pause >= remaining:
+                        return False
+                    await asyncio.sleep(pause)
+                    remaining -= pause
+                limit = min(self.options.request_timeout_ms / 1000, remaining)
+                if await self._send_one(forced, limit):
+                    forced = False
+                else:
+                    await asyncio.sleep(0.005)  # the task's request is under way
+            return queue.metrics.logs_dropped == dropped
+        finally:
+            self._flushing -= 1
+            if self._wake is not None:
+                self._wake.set()
+
+    def _drain_at_exit(self) -> None:
+        """Not closed, and the event loop is gone: send what is left without it."""
+        queue = self._queue
+        deadline = time.monotonic() + self.options.flush_timeout_ms / 1000
+        session = requests.Session()
+        guard = Deadline()
+        forced = True
+        while (remaining := deadline - time.monotonic()) > 0:
+            batch = queue.take(forced)
+            if batch is None:
+                break
+            forced = False
+            body = request_body([getattr(e, "_json", None) or serialise(e) for e in batch.items])
+            post = functools.partial(
+                session.post,
+                ingest_url(self.options.api_url or ""),
+                headers=self._get_headers(),
+                data=body,
+                timeout=remaining,
+            )
+            try:
+                guard.call(post, remaining).raise_for_status()
+            except Exception as error:
+                queue.failure(batch, *failure_of(error))
+                pause = queue.delay()
+                if pause >= deadline - time.monotonic():
+                    break
+                time.sleep(pause)
+            else:
+                queue.success(batch)
+        queue.clear()
+        guard.stop()
+        session.close()
 
     # -----------------------------------------------------------------------
     # Query / read API
@@ -447,18 +632,17 @@ class AsyncLogTideClient(BaseClient):
 
     def get_metrics(self) -> ClientMetrics:
         """Return a snapshot of current SDK metrics."""
-        with self._metrics_lock:
-            return dataclasses.replace(self._metrics)
+        with self._queue.lock:
+            return dataclasses.replace(self._queue.metrics)
 
     def reset_metrics(self) -> None:
-        """Reset all metrics to zero."""
-        with self._metrics_lock:
-            self._metrics = ClientMetrics()
-            self._latency_window.clear()
+        """Reset all SDK metrics to zero."""
+        with self._queue.lock:
+            self._queue.metrics = ClientMetrics()
 
     def get_circuit_breaker_state(self) -> CircuitState:
         """Return the current circuit breaker state."""
-        return self._circuit_breaker.state
+        return self._queue.breaker.state
 
     # -----------------------------------------------------------------------
     # Private helpers
@@ -470,100 +654,42 @@ class AsyncLogTideClient(BaseClient):
             self._session = aiohttp.ClientSession()
         return self._session
 
-    async def _flush_loop(self) -> None:
-        """Background coroutine: flush on a fixed interval until closed."""
-        interval = self.options.flush_interval / 1000.0
-        while not self._closed:
-            await asyncio.sleep(interval)
-            if not self._closed:
-                await self.flush()
-
-    async def _send_logs_with_retry(self, logs: list[LogEntry]) -> None:
-        """Send a batch with exponential backoff and circuit breaker."""
-        attempt = 0
-        delay = self.options.retry_delay_ms / 1000.0
-        state_before = self._circuit_breaker.state
-
-        while attempt <= self.options.max_retries:
-            try:
-                if self._circuit_breaker.state == CircuitState.OPEN:
-                    if self.options.debug:
-                        print("[LogTide] Circuit breaker open, skipping send")
-                    with self._metrics_lock:
-                        self._metrics.logs_dropped += len(logs)
-                    raise CircuitBreakerOpenError("Circuit breaker is open")
-
-                start_time = time.time()
-                await self._send_logs(logs)
-                latency = (time.time() - start_time) * 1000
-
-                self._circuit_breaker.record_success()
-                self._update_latency(latency)
-
-                with self._metrics_lock:
-                    self._metrics.logs_sent += len(logs)
-
-                if self.options.debug:
-                    print(f"[LogTide] Sent {len(logs)} logs ({latency:.2f}ms)")
-
-                return
-
-            except CircuitBreakerOpenError:
-                break
-
-            except Exception as e:
-                attempt += 1
-                self._circuit_breaker.record_failure()
-
-                retryable, retry_after = classify_failure(e)
-
-                with self._metrics_lock:
-                    self._metrics.errors += 1
-                    if retryable and attempt <= self.options.max_retries:
-                        self._metrics.retries += 1
-
-                # Permanent client errors (4xx except 408/429) will not become
-                # valid by retrying: drop the batch after the first attempt.
-                if not retryable:
-                    if self.options.debug:
-                        print(f"[LogTide] Non-retryable error, dropping batch: {e}")
-                    with self._metrics_lock:
-                        self._metrics.logs_dropped += len(logs)
-                    break
-
-                if attempt > self.options.max_retries:
-                    if self.options.debug:
-                        print(f"[LogTide] Failed to send logs after {attempt} attempts: {e}")
-                    with self._metrics_lock:
-                        self._metrics.logs_dropped += len(logs)
-                    break
-
-                if self.options.debug:
-                    print(f"[LogTide] Retry {attempt}/{self.options.max_retries} in {delay}s")
-
-                # A server-provided Retry-After overrides the computed backoff
-                await asyncio.sleep(retry_after if retry_after is not None else delay)
-                delay *= 2
-
-        if self._circuit_breaker.state == CircuitState.OPEN and state_before != CircuitState.OPEN:
-            with self._metrics_lock:
-                self._metrics.circuit_breaker_trips += 1
-
-    async def _send_logs(self, logs: list[LogEntry]) -> None:
-        json_string = logtide_json_dumps({"logs": [log.to_dict() for log in logs]})
+    async def _send_logs(self, logs: list[LogEntry]) -> int:
+        """POST one batch to /api/v1/ingest; returns how many the server rejected."""
+        body = request_body([getattr(e, "_json", None) or serialise(e) for e in logs])
 
         async with self._get_session().post(
-            f"{self.options.api_url}/api/v1/ingest",
+            ingest_url(self.options.api_url or ""),
             headers=self._get_headers(),
-            data=json_string,
+            data=body,
+            timeout=aiohttp.ClientTimeout(total=self._timeout),
         ) as response:
             response.raise_for_status()
+            try:
+                rejected = (await response.json()).get("rejected")
+            except Exception:
+                return 0
+        return len(rejected) if isinstance(rejected, list) else 0
 
-    # TODO: refactor update latency code repeat
-    def _update_latency(self, latency: float) -> None:
-        with self._metrics_lock:
-            self._latency_window.append(latency)
-            if len(self._latency_window) > 100:
-                self._latency_window.pop(0)
-            if self._latency_window:
-                self._metrics.avg_latency_ms = sum(self._latency_window) / len(self._latency_window)
+
+# clients never closed: best effort at exit
+_unclosed: "weakref.WeakSet[AsyncLogTideClient]" = weakref.WeakSet()
+
+
+def _drain_unclosed() -> None:
+    for client in list(_unclosed):
+        try:
+            client._drain_at_exit()
+        except Exception:
+            pass
+
+
+def _forget_parent_entries() -> None:
+    for client in list(_unclosed):
+        client._after_fork()
+
+
+atexit.register(_drain_unclosed)
+if hasattr(os, "register_at_fork"):
+    # a forked child must not send the parent's entries a second time
+    os.register_at_fork(after_in_child=_forget_parent_entries)  # type: ignore[attr-defined,unused-ignore]

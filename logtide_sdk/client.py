@@ -3,24 +3,18 @@
 import atexit
 import dataclasses
 import json
-import os
 import random
-import time
-import weakref
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
-from threading import Event, Lock, Thread, Timer
+from threading import Event, Thread
 from typing import Any
 
 import requests
 
-from logtide_sdk._base_client import BaseClient
-from logtide_sdk._retry import classify_failure
+from logtide_sdk._base_client import BaseClient, ingest_url, request_body, serialise
+from logtide_sdk._sender import Sender
 from logtide_sdk._version import SDK_NAME, VERSION
-from logtide_sdk.circuit_breaker import CircuitBreaker
 from logtide_sdk.enums import CircuitState, LogLevel
-from logtide_sdk.exceptions import CircuitBreakerOpenError
-from logtide_sdk.json_encoder import logtide_json_dumps
 from logtide_sdk.models import (
     AggregatedStatsOptions,
     AggregatedStatsResponse,
@@ -35,22 +29,6 @@ from logtide_sdk.tracecontext import generate_trace_id
 # ---------------------------------------------------------------------------
 # Module-level helpers (importable by async_client and middleware)
 # ---------------------------------------------------------------------------
-
-
-# Live sync clients, so a single at-fork hook can reset all of them in the child.
-_live_clients: "weakref.WeakSet[LogTideClient]" = weakref.WeakSet()
-
-
-def _reinit_clients_after_fork() -> None:
-    for client in list(_live_clients):
-        try:
-            client._reinit_after_fork()
-        except Exception:
-            pass
-
-
-if hasattr(os, "register_at_fork"):  # POSIX only; Windows has no fork()
-    os.register_at_fork(after_in_child=_reinit_clients_after_fork)
 
 
 # ---------------------------------------------------------------------------
@@ -75,34 +53,48 @@ class LogTideClient(BaseClient):
         """
         super().__init__(options=options)
 
-        self._buffer: list[LogEntry] = []
-        self._buffer_lock = Lock()
-        self._metrics_lock = Lock()
-        self._metrics = ClientMetrics()
-        self._circuit_breaker = CircuitBreaker(
-            threshold=options.circuit_breaker_threshold,
-            reset_timeout_ms=options.circuit_breaker_reset_ms,
-        )
-        self._latency_window: list[float] = []
-        self._flush_timer: Timer | None = None
         self._closed = False
-        self._pid = os.getpid()
 
         # Persistent HTTP session for connection reuse across requests
         self._session = requests.Session()
+        # the longest the request under way may take (flush() shortens it)
+        self._timeout = options.request_timeout_ms / 1000
+
+        # Buffer, batching and retries live in the sender, which also resets
+        # itself in forked children (prefork servers)
+        self._sender = Sender(
+            self._make_queue,
+            self._send_batch,
+            interval=options.flush_interval / 1000,
+            request_timeout=self._timeout,
+            debug=options.debug,
+        )
+        self._sender.on_fork = self._new_session
+        self._sender.deadline.on_abandon = self._new_session
 
         # Register cleanup on interpreter exit
         atexit.register(self.close)
 
-        # Reset locks, session and flush timer in forked children (prefork servers)
-        _live_clients.add(self)
-
-        # Start timer-based auto-flush
         if options.flush_interval > 0:
-            self._schedule_flush()
+            self._sender.start()
 
         if self.options.debug:
             print(f"[LogTide] Client initialized: {options.api_url}")
+
+    def _new_session(self) -> None:
+        # not closed: that would send on sockets still shared with the parent
+        self._session = requests.Session()
+
+    @property
+    def _buffer(self) -> list[LogEntry]:
+        """The entries waiting to be sent (read only, for tests and debugging)."""
+        return self._sender.queue.items()
+
+    @_buffer.setter
+    def _buffer(self, entries: list[LogEntry]) -> None:
+        self._sender.queue.clear()
+        for entry in entries:
+            self._sender.queue.add(entry, serialise(entry).encode())
 
     @contextmanager
     def with_trace_id(self, trace_id: str) -> Generator[None]:
@@ -165,21 +157,40 @@ class LogTideClient(BaseClient):
 
     def log(self, entry: LogEntry) -> None:
         """
-        Log a pre-built entry. Applies trace ID, global metadata, and
-        payload limits before buffering. Silently drops when buffer is full.
+        Log a pre-built entry. Applies trace ID, global metadata, and payload
+        limits and buffers it. Never waits for the network and never raises:
+        when the buffer is full the oldest entry is dropped and counted.
 
         Args:
             entry: Log entry to send
         """
         if self._is_logging_disabled():
+            if self._closed:
+                self._sender.queue.drop()
             return
 
-        self._check_pid()
+        try:
+            self._sender.check_pid()
+            prepared = self._prepare(entry)
+            if prepared is None:
+                return
+            data = serialise(prepared)
+            prepared._json = data  # type: ignore[attr-defined]
+            self._sender.put(prepared, data.encode("utf-8"))
+        except Exception as error:
+            self._sender.queue.drop()
+            if self.options.debug:
+                print(f"[LogTide] Entry dropped: {type(error).__name__}")
+
+    def _prepare(self, entry: LogEntry) -> LogEntry | None:
+        """The entry as it is sent, or None when a hook or sampling drops it."""
         self._pin_trace_id_to_entry(entry)
 
         # Merge global metadata (entry metadata wins on collision)
         if self.options.global_metadata:
             entry.metadata = {**self.options.global_metadata, **entry.metadata}
+
+        self._stamp_hostname(entry)
 
         # Stamp SDK identity (spec 003 §3); caller-provided value wins
         if "sdk" not in entry.metadata:
@@ -195,32 +206,15 @@ class LogTideClient(BaseClient):
                     print(f"[LogTide] before_send raised, keeping entry: {hook_error}")
             else:
                 if result is None:
-                    return
+                    return None
                 entry = result
 
         # Sampling (applied after before_send, spec 005 §5)
         if self.options.sample_rate < 1.0 and random.random() > self.options.sample_rate:
-            return
+            return None
 
         self._apply_payload_limits(entry)
-
-        # TODO: move than logic from there
-        should_flush = False
-        with self._buffer_lock:
-            if len(self._buffer) >= self.options.max_buffer_size:
-                if self.options.debug:
-                    print(f"[LogTide] Buffer full, dropping log: {entry.message}")
-                with self._metrics_lock:
-                    self._metrics.logs_dropped += 1
-                return
-
-            self._buffer.append(entry)
-            if len(self._buffer) >= self.options.batch_size:
-                should_flush = True
-
-        # Flush outside the lock to avoid a deadlock on re-entry
-        if should_flush:
-            self.flush()
+        return entry
 
     def debug(
         self,
@@ -374,16 +368,15 @@ class LogTideClient(BaseClient):
     # Flush & send
     # -----------------------------------------------------------------------
 
-    def flush(self) -> None:
-        """Flush all buffered logs to the LogTide API immediately."""
-        self._check_pid()
-        with self._buffer_lock:
-            if not self._buffer:
-                return
-            logs_to_send = self._buffer[:]
-            self._buffer.clear()
+    def flush(self, timeout: float | None = None) -> bool:
+        """Send what is buffered now, trying at least once.
 
-        self._send_logs_with_retry(logs_to_send)
+        Returns within ``timeout`` seconds (``flush_timeout_ms`` by default), True
+        when everything buffered at the call was accepted by the server.
+        """
+        if timeout is None:
+            timeout = self.options.flush_timeout_ms / 1000
+        return self._sender.flush(timeout)
 
     # -----------------------------------------------------------------------
     # Query / read API
@@ -552,14 +545,13 @@ class LogTideClient(BaseClient):
         Returns:
             ClientMetrics dataclass with counters and average latency
         """
-        with self._metrics_lock:
-            return dataclasses.replace(self._metrics)
+        with self._sender.queue.lock:
+            return dataclasses.replace(self._sender.queue.metrics)
 
     def reset_metrics(self) -> None:
         """Reset all SDK metrics to zero."""
-        with self._metrics_lock:
-            self._metrics = ClientMetrics()
-            self._latency_window.clear()
+        with self._sender.queue.lock:
+            self._sender.queue.metrics = ClientMetrics()
 
     def get_circuit_breaker_state(self) -> CircuitState:
         """
@@ -568,23 +560,22 @@ class LogTideClient(BaseClient):
         Returns:
             CircuitState enum value (CLOSED, OPEN, or HALF_OPEN)
         """
-        return self._circuit_breaker.state
+        return self._sender.queue.breaker.state
 
     # -----------------------------------------------------------------------
     # Lifecycle
     # -----------------------------------------------------------------------
 
     def close(self) -> None:
-        """Flush remaining logs, cancel the timer, and close the HTTP session."""
+        """Flush (within ``flush_timeout_ms``), stop sending and close the session.
+
+        What could not be delivered is counted as dropped. Safe to call twice.
+        """
         if self._closed:
             return
 
         self._closed = True
-
-        if self._flush_timer:
-            self._flush_timer.cancel()
-
-        self.flush()
+        self._sender.close(self.options.flush_timeout_ms / 1000)
         self._session.close()
 
         if self.options.debug:
@@ -601,151 +592,24 @@ class LogTideClient(BaseClient):
     # Private helpers
     # -----------------------------------------------------------------------
 
-    def _send_logs_with_retry(self, log_entries: list[LogEntry]) -> None:
-        """Send a batch of logs with exponential backoff and circuit breaker."""
-        attempt = 0
-        delay = self.options.retry_delay_ms / 1000.0
-        state_before = self._circuit_breaker.state
+    def _send_batch(self, entries: list[LogEntry], timeout: float) -> int:
+        self._timeout = timeout
+        return self._send_logs(entries)
 
-        while attempt <= self.options.max_retries:
-            try:
-                if self._circuit_breaker.state == CircuitState.OPEN:
-                    if self.options.debug:
-                        print("[LogTide] Circuit breaker open, skipping send")
-                    with self._metrics_lock:
-                        self._metrics.logs_dropped += len(log_entries)
-                    raise CircuitBreakerOpenError("Circuit breaker is open")
-
-                start_time = time.time()
-                self._send_logs(log_entries)
-                latency = (time.time() - start_time) * 1000
-
-                self._circuit_breaker.record_success()
-                self._update_latency(latency)
-
-                with self._metrics_lock:
-                    self._metrics.logs_sent += len(log_entries)
-
-                if self.options.debug:
-                    print(f"[LogTide] Sent {len(log_entries)} logs ({latency:.2f}ms)")
-
-                return
-
-            except CircuitBreakerOpenError:
-                break
-
-            except Exception as e:
-                attempt += 1
-                self._circuit_breaker.record_failure()
-
-                retryable, retry_after = classify_failure(e)
-
-                with self._metrics_lock:
-                    self._metrics.errors += 1
-                    if retryable and attempt <= self.options.max_retries:
-                        self._metrics.retries += 1
-
-                # Permanent client errors (4xx except 408/429) will not become
-                # valid by retrying: drop the batch after the first attempt.
-                if not retryable:
-                    if self.options.debug:
-                        print(f"[LogTide] Non-retryable error, dropping batch: {e}")
-                    with self._metrics_lock:
-                        self._metrics.logs_dropped += len(log_entries)
-                    break
-
-                if attempt > self.options.max_retries:
-                    if self.options.debug:
-                        print(f"[LogTide] Failed to send logs after {attempt} attempts: {e}")
-                    with self._metrics_lock:
-                        self._metrics.logs_dropped += len(log_entries)
-                    break
-
-                if self.options.debug:
-                    print(f"[LogTide] Retry {attempt}/{self.options.max_retries} in {delay}s")
-
-                # Abort retries if the client was closed while we were in-flight.
-                # The session is gone — all remaining attempts would fail anyway.
-                if self._closed:
-                    with self._metrics_lock:
-                        self._metrics.logs_dropped += len(log_entries)
-                    break
-
-                # A server-provided Retry-After overrides the computed backoff
-                time.sleep(retry_after if retry_after is not None else delay)
-                delay *= 2
-
-        # Only count a trip when the circuit *transitions* to OPEN during this call,
-        # not on every subsequent call while it's already open.
-        if self._circuit_breaker.state == CircuitState.OPEN and state_before != CircuitState.OPEN:
-            with self._metrics_lock:
-                self._metrics.circuit_breaker_trips += 1
-
-    def _send_logs(self, log_entries: list[LogEntry]) -> None:
-        """POST a batch of serialized log entries to /api/v1/ingest."""
-        json_string = logtide_json_dumps({"logs": [log.to_dict() for log in log_entries]})
+    def _send_logs(self, log_entries: list[LogEntry]) -> int:
+        """POST one batch to /api/v1/ingest; returns how many the server rejected."""
+        body = request_body([getattr(e, "_json", None) or serialise(e) for e in log_entries])
+        timeout = self._timeout
 
         response = self._session.post(
-            f"{self.options.api_url}/api/v1/ingest",
+            ingest_url(self.options.api_url or ""),
             headers=self._get_headers(),
-            data=json_string,
-            timeout=30,
+            data=body,
+            timeout=int(timeout) if timeout == int(timeout) else timeout,
         )
         response.raise_for_status()
-
-    def _check_pid(self) -> None:
-        """Fallback for forks that bypassed ``os.register_at_fork``."""
-        if self._pid != os.getpid():
-            self._reinit_after_fork()
-
-    def _reinit_after_fork(self) -> None:
-        """
-        Make the client usable in a forked child process.
-
-        After ``fork()`` only the forking thread survives: the flush timer is
-        dead, locks may be held by threads that no longer exist, and the HTTP
-        connection pool is shared with the parent. Everything process-bound is
-        recreated. Entries still buffered belong to the parent (which sends
-        them), so the child's copy is dropped to avoid duplicates.
-        """
-        if self._pid == os.getpid():
-            return
-        self._pid = os.getpid()
-        self._buffer = []
-        self._buffer_lock = Lock()
-        self._metrics_lock = Lock()
-        self._metrics = ClientMetrics()
-        self._latency_window = []
-        self._circuit_breaker = CircuitBreaker(
-            threshold=self.options.circuit_breaker_threshold,
-            reset_timeout_ms=self.options.circuit_breaker_reset_ms,
-        )
-        self._session = requests.Session()
-        self._flush_timer = None
-        if not self._closed and self.options.flush_interval > 0:
-            self._schedule_flush()
-
-    def _schedule_flush(self) -> None:
-        """Schedule the next timer-based auto-flush."""
-        if self._closed:
-            return
-        interval = self.options.flush_interval / 1000.0
-        self._flush_timer = Timer(interval, self._auto_flush)
-        self._flush_timer.daemon = True
-        self._flush_timer.start()
-
-    def _auto_flush(self) -> None:
-        """Timer callback: flush then reschedule."""
-        if not self._closed:
-            self.flush()
-            self._schedule_flush()
-
-    # TODO: refactor update latency code repeat
-    def _update_latency(self, latency: float) -> None:
-        """Update the rolling average latency (100-sample window)."""
-        with self._metrics_lock:
-            self._latency_window.append(latency)
-            if len(self._latency_window) > 100:
-                self._latency_window.pop(0)
-            if self._latency_window:
-                self._metrics.avg_latency_ms = sum(self._latency_window) / len(self._latency_window)
+        try:
+            rejected = response.json().get("rejected")
+        except Exception:
+            return 0
+        return len(rejected) if isinstance(rejected, list) else 0

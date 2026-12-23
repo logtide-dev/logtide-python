@@ -1,5 +1,6 @@
 """Python standard-library logging integration for LogTide SDK."""
 
+import copy
 import logging
 
 from logtide_sdk.client import LogTideClient
@@ -72,11 +73,18 @@ class LogTideHandler(logging.Handler):
             if record.exc_info and record.exc_info[1] is not None:
                 metadata["exception"] = serialize_exception(record.exc_info[1])
 
+            if record.stack_info:
+                metadata["stack"] = record.stack_info
+
+            # the message as written: the traceback is in the exception above
+            plain = copy.copy(record)
+            plain.exc_info = plain.exc_text = plain.stack_info = None
+
             self.client.log(
                 LogEntry(
                     service=self.service,
                     level=logtide_level,
-                    message=self.format(record),
+                    message=self.format(plain),
                     metadata=metadata,
                 )
             )

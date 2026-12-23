@@ -30,6 +30,7 @@
 - **Query API** for searching and filtering logs
 - **Live tail** with Server-Sent Events (SSE)
 - **Distributed tracing** — OpenTelemetry preset exporting spans to LogTide, W3C `traceparent` propagation, logs correlated with the active span
+- **AI calls** recorded as spans, with conversations, tokens and errors, for the OpenAI and Anthropic clients and any other provider
 - **Global metadata** added to all logs
 - **Structured exception serialization** with parsed stack frames
 - **Internal metrics** (logs sent, errors, latency, circuit breaker trips)
@@ -67,8 +68,12 @@ pip install logtide-sdk[starlette]
 # OpenTelemetry tracing preset (spans exported to LogTide)
 pip install logtide-sdk[otel]
 
+# AI calls (needs otel, plus the client you use)
+pip install logtide-sdk[otel,openai]
+pip install logtide-sdk[otel,anthropic]
+
 # Install all extras
-pip install logtide-sdk[async,flask,django,fastapi,starlette]
+pip install logtide-sdk[async,flask,django,fastapi,starlette,otel,openai,anthropic]
 ```
 
 ## Quick Start
@@ -96,26 +101,61 @@ client.close()
 
 ### Basic Options
 
-| Option           | Type  | Default      | Description                              |
-| ---------------- | ----- | ------------ | ---------------------------------------- |
-| `api_url`        | `str` | **required** | Base URL of your LogTide instance        |
-| `api_key`        | `str` | **required** | Project API key (starts with `lp_`)      |
-| `batch_size`     | `int` | `100`        | Logs per batch before an immediate flush |
-| `flush_interval` | `int` | `5000`       | Auto-flush interval in ms                |
+| Option           | Type  | Default      | Description                                        |
+| ---------------- | ----- | ------------ | -------------------------------------------------- |
+| `api_url`        | `str` | **required** | Base URL of your LogTide instance                  |
+| `api_key`        | `str` | **required** | Project API key (starts with `lp_`)                |
+| `batch_size`     | `int` | `100`        | Logs per request (at most 1000); a full one is sent at once |
+| `flush_interval` | `int` | `5000`       | Auto-flush interval in ms                          |
+| `hostname`       | `str` | system's     | Host name sent with every entry, `""` sends none   |
 
 ### Advanced Options
 
-| Option                      | Type                   | Default   | Description                                    |
-| --------------------------- | ---------------------- | --------- | ---------------------------------------------- |
-| `max_buffer_size`           | `int`                  | `10000`   | Max buffered logs; excess are silently dropped |
-| `max_retries`               | `int`                  | `3`       | Max retry attempts on send failure             |
-| `retry_delay_ms`            | `int`                  | `1000`    | Initial retry delay (doubles each attempt)     |
-| `circuit_breaker_threshold` | `int`                  | `5`       | Consecutive failures before opening circuit    |
-| `circuit_breaker_reset_ms`  | `int`                  | `30000`   | Time before testing a half-open circuit        |
-| `debug`                     | `bool`                 | `False`   | Print debug output to console                  |
-| `global_metadata`           | `dict`                 | `{}`      | Metadata merged into every log entry           |
-| `auto_trace_id`             | `bool`                 | `False`   | Auto-generate a W3C trace ID per log           |
-| `payload_limits`            | `PayloadLimitsOptions` | see below | Safeguards against oversized payloads          |
+| Option                      | Type                   | Default    | Description                                       |
+| --------------------------- | ---------------------- | ---------- | ------------------------------------------------- |
+| `max_buffer_size`           | `int`                  | `20000`    | Most entries held; past it the oldest are dropped |
+| `max_buffer_bytes`          | `int`                  | 16 MiB     | The same limit in bytes                           |
+| `max_batch_bytes`           | `int`                  | 5 MiB      | Most bytes in one request                         |
+| `max_retries`               | `int`                  | `30`       | Retries of one batch, about five minutes          |
+| `retry_delay_ms`            | `int`                  | `1000`     | First retry pause, doubles up to 10 s             |
+| `request_timeout_ms`        | `int`                  | `30000`    | Longest one whole request may take                |
+| `flush_timeout_ms`          | `int`                  | `10000`    | Longest `flush()` and `close()` wait              |
+| `circuit_breaker_threshold` | `int`                  | `5`        | Failures before pausing, `0` disables             |
+| `circuit_breaker_reset_ms`  | `int`                  | `10000`    | Pause before trying again                         |
+| `debug`                     | `bool`                 | `False`    | Print debug output to console                     |
+| `global_metadata`           | `dict`                 | `{}`       | Metadata merged into every log entry              |
+| `auto_trace_id`             | `bool`                 | `False`    | Auto-generate a W3C trace ID per log              |
+| `payload_limits`            | `PayloadLimitsOptions` | see below  | Safeguards against oversized payloads             |
+
+### Delivery
+
+Logging never waits for the server: entries are buffered and a background thread (a task for the
+async client) sends them, oldest first, one request at a time.
+
+- While the server is unreachable, or answers `408`, `429` or `5xx`, the batch is kept and retried.
+  `Retry-After` is obeyed. After an outage everything still buffered is delivered, in order.
+- A request refused with `400` or `413` is split until the bad entry is alone, so it costs only itself.
+  After two whole batches in a row are refused, the next ones are sent once and dropped, with one
+  warning, until one is accepted.
+- `401`, `403` and other `4xx` drop the batch. A refused key is warned about once, on the
+  `logtide_sdk` logger.
+- When the buffer is full the oldest entries go. `get_metrics().logs_dropped` counts every entry lost.
+- `flush()` returns `True` when what was buffered got through, within `flush_timeout_ms`.
+  `close()` flushes, then drops and counts what is left.
+- Delivery is at least once: a request that timed out may already have been stored.
+
+Scripts and workers: `close()` runs at exit, so a script can simply end; with the server down it
+waits up to `flush_timeout_ms`. A client created before `fork()` (gunicorn `--preload`, Celery
+prefork) works in the child, which starts with an empty buffer while the parent sends its own.
+Children of `multiprocessing` are flushed when they end, and so are Celery's prefork workers, on
+their `worker_process_shutdown` signal: nothing to add to your app. A process ended with
+`os._exit()`, or killed, loses what is buffered: close the client first.
+
+With the async client call `await client.close()` (or use `async with`). If you do not, what is left
+is sent at exit, without the event loop.
+
+The spans of `configure_tracing` follow the same rules (a span batch is retried, split and counted
+the same way); `get_span_metrics()` in `logtide_sdk.otel` returns their counters.
 
 ### Payload Limits
 
@@ -143,7 +183,9 @@ client = LogTideClient(
 )
 ```
 
-Base64-encoded strings (data URIs or long base64 blobs) are automatically replaced with `"[BASE64 DATA REMOVED]"`.
+Embedded files are replaced with `"[BASE64 DATA REMOVED: N bytes]"`: `data:` URIs, and base64
+of 4 KiB or more that does not decode to text. Ids, hashes, tokens and paths are kept, trimmed by
+length like any other string. Integers beyond 2^53 are sent as strings, so they keep their digits.
 
 ---
 
@@ -183,6 +225,9 @@ Generated metadata:
   }
 }
 ```
+
+`stacktrace` starts where the exception was thrown and runs outwards (at most the innermost 100
+frames): LogTide groups errors by it. `raw` is the usual Python traceback.
 
 ---
 
@@ -405,6 +450,134 @@ with client.with_new_trace_id():
 ```
 
 An explicit `trace_id` wins over the active span, which wins over the scope and the client-level ID.
+
+---
+
+## AI calls
+
+`logtide_sdk.ai` records calls to language models as spans, which LogTide shows as conversations
+with tokens and cost. The `openai` (1.92 or newer) and `anthropic` (0.60 or newer) clients are
+optional: install the one you use. Importing the SDK loads neither.
+
+```bash
+pip install logtide-sdk[otel,openai,anthropic]
+```
+
+```python
+from anthropic import Anthropic
+from openai import OpenAI
+
+from logtide_sdk.ai import with_conversation, wrap_anthropic, wrap_openai
+from logtide_sdk.otel import configure_tracing
+
+configure_tracing(dsn='https://lp_your_api_key_here@logs.example.com', service='support-bot')
+
+openai_client = wrap_openai(OpenAI())
+claude = wrap_anthropic(Anthropic())
+
+with with_conversation(ticket_id):
+    with openai_client.chat.completions.stream(model='gpt-4o', messages=messages) as stream:
+        print(stream.get_final_completion().choices[0].message.content)
+```
+
+The wrapped client is a copy of yours, still an instance of its class, sharing its connections. Your client is
+left as it was. Sync and async clients give the same results, errors and streams as before, and
+without `configure_tracing` nothing is recorded.
+
+Recorded calls:
+
+- OpenAI: chat completions, responses and embeddings, also through `parse`, `stream`,
+  `with_raw_response` and `with_streaming_response`
+- Anthropic: `messages.create` and `beta.messages.create`, also through `parse`, `stream`,
+  `tool_runner`, message threads, `with_raw_response` and `with_streaming_response`
+
+Each call is one span, retries included. Streams, tool runners and threads often send their
+requests later: they keep the conversation and the parent span that were current when you called
+them, and the tools of a tool runner run in that context too.
+
+### Options
+
+```python
+wrap_openai(
+    client,
+    capture_content=False,     # default: no prompts, answers, tool arguments or error messages
+    conversation_id='abc',     # for every call of this client; with_conversation() wins over it
+    provider='groq',           # for OpenAI or Anthropic compatible providers
+    scope=scope,               # parent span, from logtide_sdk.Scope
+    keep_client_telemetry=False,  # see "Clients with their own spans"
+)
+```
+
+Without either, the `conversation` of a Responses request is used. A call is a child of the span
+of `scope`, or of the active OpenTelemetry span, or of the span of the current LogTide scope.
+Otherwise it starts its own trace.
+
+### Content
+
+Content is off by default. With it off, a failed call records the error type and the HTTP status,
+never the provider's message, which can quote the prompt.
+
+With `capture_content=True` messages and system instructions are recorded in the OpenTelemetry
+GenAI shape. Images, audio, documents and embedded MCP resources are replaced by their type and
+size, and their links are left out, also inside tool results. A URL written in ordinary text or in
+the arguments of a tool stays. Errors of embedding calls are recorded without their message. The input of an embedding
+is never recorded. Each attribute is kept under 10 240 characters: the oldest messages are dropped
+first, then long strings are shortened.
+
+### Tokens
+
+`gen_ai.usage.input_tokens` is always all input tokens, cached ones included, also for Anthropic,
+which counts them apart. When Anthropic reports `usage.iterations`, its entries are added up. A
+value the provider does not send is left out. Streaming options are never added for you: to get
+token counts on OpenAI chat streams pass `stream_options={'include_usage': True}`.
+
+### Other providers and tools
+
+```python
+from logtide_sdk.ai import start_ai_call
+
+with start_ai_call(provider='mistral', model='mistral-large-latest') as call:
+    answer = ask_mistral(question)
+    call.record_response(model=answer.model, id=answer.id, finish_reasons=['stop'])
+    call.record_usage(input_tokens=answer.prompt_tokens, output_tokens=answer.completion_tokens)
+
+# a tool your code runs for the model
+with start_ai_call(operation='execute_tool', tool_name='get_order',
+                   capture_content=True, tool_arguments=args) as call:
+    call.record_response(tool_result=get_order(**args))
+```
+
+An exception that leaves the `with` block is recorded and raised again. Without the block, use
+`record_error` and `end`. `input_tokens` must include cached tokens.
+
+### Clients with their own spans
+
+Recent versions of the `anthropic` client create their own OpenTelemetry spans, which
+`configure_tracing` would send to LogTide too, counting every call twice. `wrap_anthropic` turns
+them off on the client it returns. Your own client keeps them.
+
+This includes the spans of the client's tool runner (the run and each tool it executes): nothing is
+recorded in their place. To see the tools, record them yourself with
+`start_ai_call(operation='execute_tool', tool_name=...)`.
+
+With `keep_client_telemetry=True` the client's spans stay on, for example when they go to another
+backend. If they reach LogTide as well, calls are counted twice.
+
+### Limits
+
+- A stream span ends when the stream is read to the end, fails or is closed. A stream left with
+  `break` and never closed ends when Python collects it, at the latest when `provider.shutdown()`
+  is called or the process exits, with the time of the last data received. Use `with` to end it at
+  once.
+- A call whose coroutine is never awaited records nothing. At most 1000 calls can be open at once:
+  past that the oldest one is dropped without being exported.
+- A raw response body you read yourself (`iter_bytes`, `iter_lines`) gives a span without usage or
+  response details.
+- OpenAI's `ResponsesToolRunner` receives the client only when you `run()` or `iterate()` it and
+  keeps no context of its own: its requests use the one in which they are sent. Call `run()`, or
+  iterate the whole of `iterate()`, inside `with_conversation`.
+- Not recorded: the legacy completions endpoint, the Assistants, Realtime and websocket APIs,
+  batches, token counting and reading back a background response.
 
 ---
 

@@ -19,7 +19,12 @@ class CircuitBreaker:
     the circuit when threshold is reached.
     """
 
-    def __init__(self, threshold: int = 5, reset_timeout_ms: int = 30000) -> None:
+    def __init__(
+        self,
+        threshold: int = 5,
+        reset_timeout_ms: int = 30000,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         """
         Initialize circuit breaker.
 
@@ -27,7 +32,8 @@ class CircuitBreaker:
             threshold: Number of consecutive failures before opening circuit
             reset_timeout_ms: Time in ms before attempting to close circuit
         """
-        self.threshold = threshold
+        self.threshold = threshold  # 0 disables the breaker
+        self._clock = clock
         self.reset_timeout_ms = reset_timeout_ms
         self._state = CircuitState.CLOSED
         self._failure_count = 0
@@ -45,14 +51,16 @@ class CircuitBreaker:
         """Record a successful operation."""
         with self._lock:
             self._failure_count = 0
-            if self._state == CircuitState.HALF_OPEN:
-                self._state = CircuitState.CLOSED
+            # also when open: an attempt forced by flush() got through
+            self._state = CircuitState.CLOSED
 
     def record_failure(self) -> None:
         """Record a failed operation."""
         with self._lock:
             self._failure_count += 1
-            self._last_failure_time = time.time()
+            self._last_failure_time = self._clock()
+            if self.threshold <= 0:
+                return
 
             # A single failure in HALF_OPEN immediately re-opens the circuit.
             # In CLOSED state, only open once the threshold is reached.
@@ -89,10 +97,18 @@ class CircuitBreaker:
     def _check_half_open(self) -> None:
         """Check if circuit should transition to half-open state."""
         if self._state == CircuitState.OPEN:
-            time_since_failure = (time.time() - self._last_failure_time) * 1000
+            time_since_failure = (self._clock() - self._last_failure_time) * 1000
             if time_since_failure >= self.reset_timeout_ms:
                 self._state = CircuitState.HALF_OPEN
                 self._failure_count = 0
+
+    def remaining(self) -> float:
+        """Seconds until an open breaker lets one request through."""
+        with self._lock:
+            if self._state != CircuitState.OPEN:
+                return 0.0
+            waited = self._clock() - self._last_failure_time
+            return max(0.0, self.reset_timeout_ms / 1000 - waited)
 
     def reset(self) -> None:
         """Reset circuit breaker to closed state."""

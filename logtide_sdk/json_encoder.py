@@ -2,6 +2,7 @@ import contextlib
 import dataclasses
 import datetime
 import json
+import math
 from collections.abc import Callable, Mapping, Sequence
 from decimal import Decimal
 from enum import Enum
@@ -29,6 +30,7 @@ def logtide_json_dumps(obj: Any) -> str:
             default=lambda o: to_json_value(o, set()),
             separators=(",", ":"),
             ensure_ascii=False,
+            allow_nan=False,  # NaN is not JSON: the server would refuse the request
         )
     except Exception:
         return json.dumps(to_json_value(obj, set()), separators=(",", ":"), ensure_ascii=False)
@@ -42,11 +44,13 @@ JsonDict = dict[str, JsonValue]
 
 def to_json_value(o: Any, seen: set[int]) -> JsonValue:
     try:
+        if isinstance(o, float) and not math.isfinite(o):
+            return None
         if isinstance(o, (int, float, str, bool, type(None))):
             return o
 
         if id(o) in seen:
-            return "<circular reference>"
+            return "[circular]"
 
         seen = seen.copy()
         seen.add(id(o))

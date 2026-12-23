@@ -31,6 +31,7 @@ class LogEntry:
     trace_id: str | None = None
     span_id: str | None = None
     session_id: str | None = None
+    hostname: str | None = None
 
     def __post_init__(self) -> None:
         """Initialize default values."""
@@ -43,7 +44,7 @@ class LogEntry:
         """Convert to dictionary for JSON serialization."""
         result: dict[str, Any] = {
             "service": self.service,
-            "level": self.level.value,
+            "level": getattr(self.level, "value", self.level),
             "message": self.message,
             "time": self.time,
             "metadata": self.metadata,
@@ -54,6 +55,8 @@ class LogEntry:
             result["span_id"] = self.span_id
         if self.session_id is not None:
             result["session_id"] = self.session_id
+        if self.hostname:
+            result["hostname"] = self.hostname
         return result
 
 
@@ -67,11 +70,11 @@ class ClientOptions:
     local_mode: bool | Literal["if_unset_api_key"] = False
     batch_size: int = 100
     flush_interval: int = 5000
-    max_buffer_size: int = 10000
-    max_retries: int = 3
+    max_buffer_size: int = 20_000
+    max_retries: int = 30
     retry_delay_ms: int = 1000
     circuit_breaker_threshold: int = 5
-    circuit_breaker_reset_ms: int = 30000
+    circuit_breaker_reset_ms: int = 10_000
     enable_metrics: bool = True
     debug: bool = False
     global_metadata: dict[str, Any] = field(default_factory=dict)
@@ -80,6 +83,11 @@ class ClientOptions:
     service: str | None = None
     before_send: Callable[["LogEntry"], "LogEntry | None"] | None = None
     sample_rate: float = 1.0
+    max_buffer_bytes: int = 16 * 1024 * 1024
+    max_batch_bytes: int = 5 * 1024 * 1024
+    request_timeout_ms: int = 30_000
+    flush_timeout_ms: int = 10_000
+    hostname: str | None = None  # None: the system's; "": send none
 
     def __post_init__(self) -> None:
         if self.dsn:
